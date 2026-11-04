@@ -1,0 +1,29 @@
+# 本机环境与私有数据
+.venv/
+__pycache__/
+*.py[cod]
+node_modules/
+dist/
+runtime/
+runtime-*/
+tmp*/
+**/tmp*/
+*.db
+*.db-*
+*.sqlite*
+*.log
+.env
+.env.*
+!.env.example
+.codex/
+.agents/
+*.png
+*.jpg
+*.pdf
+# 一次性、特定旧账户迁移工具（本机保留）
+backend/migrate_selected.py
+backend/promote_history.py
+backend/audit_cost.py
+# 本机开发过程记录，含旧路径和真实使用上下文
+DEVELOPMENT_HISTORY.md
+DEVELOPMENT_PLAN.md

@@ -25,11 +25,11 @@ export default function Alerts({visible}:{visible:boolean}){
 
   async function refresh(){
     const version=notificationVersion.current;
-    const [options,data,desktop]=await Promise.all([api('analysis/options'),api('alerts'),api('desktop/status')]);
-    setAssets(options.filter((asset:Security)=>['SH','SZ'].includes(asset.market)&&['stock','etf'].includes(asset.kind)));
+    const [data,desktop]=await Promise.all([api('alerts'),api('desktop/status')]);
+    setAssets(data.securities.filter((asset:Security)=>['SH','SZ'].includes(asset.market)&&['stock','etf'].includes(asset.kind)));
     setRules(data.rules);setEvents(data.events);setStatus(data.status);
     if(version===notificationVersion.current)setDesktop(desktop);
-    const ids=new Set(data.events.map((event:any)=>event.id));
+    const ids=new Set<string>(data.events.map((event:any)=>event.id));
     if(version===notificationVersion.current&&desktop.notifications_enabled&&!desktop.connected&&seen.current&&permission==='granted')data.events.filter((event:any)=>!event.acknowledged&&!seen.current!.has(event.id)).forEach((event:any)=>{
         const direction=event.direction==='above'?'达到':'跌至';
         new Notification(`${event.name||event.code} 价格提醒`,{body:`${direction} ¥${event.price}，阈值 ¥${event.threshold}`});
@@ -86,6 +86,7 @@ export default function Alerts({visible}:{visible:boolean}){
           <label>价格（元）<input inputMode="decimal" value={rule.threshold} onChange={event=>update(index,'threshold',event.target.value)} placeholder="例如 12.50"/></label>
           <label className="rule-toggle"><input type="checkbox" checked={rule.enabled} onChange={event=>update(index,'enabled',event.target.checked)}/>启用</label>
           {rule.triggered&&<small className="triggered-label">条件已触发</small>}
+          <button disabled={busy} onClick={async()=>{try{await api(`alerts/${rule.id}/snooze`,{minutes:30});setMessage('此提醒延后30分钟，届时仍需满足价格及方案条件。')}catch(e:any){setMessage(e.message)}}}>延后30分钟</button>
           <button className="remove-rule" aria-label="删除提醒" title="删除提醒" onClick={()=>setRules(rules.filter((_,i)=>i!==index))}>×</button>
         </div>)}</div>
         <div className="actions"><button onClick={addRule}>＋ 添加提醒</button><button className="primary" disabled={busy} onClick={save}>{busy?'保存中…':'保存提醒规则'}</button></div>

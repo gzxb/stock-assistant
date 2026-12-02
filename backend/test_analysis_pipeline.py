@@ -13,6 +13,7 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_isolation_order_progress_and_evidence(self):
         evidence=self.evidence();saved=[];calls=[];active=0;peak=0
+        evidence['decision_framework']=dict(version='test',captured_at='2026-11-03',portfolio={'total':'1000'},funds=[],instruction='日期与口径',stocks=[dict(key='SZ|stock|'+str(i),metrics=[dict(evidence_id='SZ|stock|'+str(i)+':financial_trends')]) for i in range(3)])
         async def request(config,messages):
             nonlocal active,peak
             payload=json.loads(messages[1]['content'].split('\n\n',1)[1]);calls.append(payload)
@@ -24,6 +25,11 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         for payload in calls[1:4]:
             self.assertEqual(len(payload['assets']),1)
             self.assertIn('evidence_id',payload['assets'][0]['research']['financial_trends'])
+            frame=payload['decision_framework']
+            self.assertNotIn('portfolio',frame)
+            self.assertEqual(len(frame['stocks']),1)
+            self.assertEqual(frame['stocks'][0]['metrics'][0]['evidence_id'],'SZ:'+payload['assets'][0]['code']+':financial_trends')
+        self.assertEqual(calls[-1]['decision_framework']['portfolio']['total'],'1000')
         self.assertEqual(len(calls[-1]['security_reports']),3)
         self.assertEqual(evidence['analysis_pipeline']['status'],'completed')
         self.assertNotIn('evidence_id',evidence['assets'][0]['research']['financial_trends'])

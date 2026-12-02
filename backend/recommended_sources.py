@@ -1,7 +1,6 @@
 """Public decision evidence. Provider facts, opinions and unknowns stay separate."""
 import hashlib
 import io
-import json
 import math
 import re
 from concurrent.futures import ThreadPoolExecutor
@@ -13,7 +12,7 @@ import httpx
 from bs4 import BeautifulSoup
 from pypdf import PdfReader
 from research import TZ
-from research_sources import request, numeric, clean, collect, now, fund_page
+from research_sources import request, numeric, clean, collect, fund_page, select_stock_documents
 
 DATA_HOSTS=('https://datacenter-web.eastmoney.com/api/data/v1/get',
             'https://datacenter.eastmoney.com/api/data/v1/get')
@@ -108,7 +107,6 @@ def event_dataset(code,market,kind):
         notes='最多30条，含过去180天及已披露未来一年。预告不是实际业绩，方案不等于实施；增减持披露不等于未来计划。公告日期不是事件生效日，未来日期可能变更；空列表只表示该接口本次未返回记录。')
 
 def fund_rules(code,market):
-    url=f'https://fundf10.eastmoney.com/jjfl_{code}.html'
     text,page_meta=fund_page(f'jjfl_{code}.html',request)
     soup=BeautifulSoup(text,'html.parser')
     if not soup.title or not re.search(r'\('+code+r'\)',soup.title.get_text()):raise ValueError('基金身份不匹配')
@@ -314,10 +312,7 @@ def announcement_pdfs(code,market):
     fallback=index['status']!='available' or not index.get('items')
     if fallback:index=collect('announcements',code,market)
     if index['status']!='available':raise ValueError('公告索引不可用')
-    items=index['items'];selected=items[:1]
-    for item in [i for i in items if i.get('risk_keywords')]+items:
-        if item not in selected:selected.append(item)
-        if len(selected)>=3:break
+    items=index['items'];selected=select_stock_documents(items)
     result=[]
     for item in selected:
         entry=dict(item)
@@ -335,8 +330,9 @@ def announcement_pdfs(code,market):
     if result and not any(r['status']=='available' for r in result):raise ValueError('选取公告PDF均未取得')
     return dict(source='东方财富公告PDF附件（备用）' if fallback else '巨潮资讯官方公告PDF',url=index['url'],items=result,
         fallback_used=fallback,
+        selection_version=2,
         available_documents=sum(r['status']=='available' for r in result),
-        notes='优先巨潮官方公告附件，官方索引失败时使用东方财富关联附件并标记备用。选取最新及风险关键词公告，最多3份，非全部公告；失败与扫描页不可当作无风险。')
+        notes='优先巨潮官方附件，失败时使用东方财富并标记。兼顾最新事件、定期报告、经营审计说明和风险公告，最多5份，仅覆盖当前索引；失败与扫描页保留缺口。')
 
 def breadth_summary(rows,total):
     seen=set();up=down=flat=missing=0;amount=Decimal(0);amount_missing=0;stamps=[]

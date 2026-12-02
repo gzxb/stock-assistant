@@ -1,7 +1,6 @@
 """Read-only dashboard valuation; daily trading cash flows are not investment gains."""
 import asyncio,json
 from decimal import Decimal,ROUND_HALF_UP
-from datetime import datetime
 
 def quote_period(now,kind,calendar):
  if kind=='fund':return 'fund:'+str(int(now.timestamp())//1800)
@@ -74,3 +73,4 @@ def install(app,db,assets,stock_quote,fund_quote,clock,calendar):
   stocks=[r for r in rows if r['kind']!='fund'];held=[r for r in rows if Decimal(r['quantity'])>0]
   def total(items,field):return money(sum((Decimal(r[field]) for r in items),Decimal(0))) if items and all(r.get(field) is not None for r in items) else None
   return dict(at=clock().isoformat(),rows=rows,stock_day_pnl=total(stocks,'day_pnl'),market_value=total(held,'market_value'),holding_pnl=total(held,'pnl'),cash=json.loads(cash[0]) if cash else {},latest=latest,missing=sum(r.get('market_value') is None for r in held))
+ return quote

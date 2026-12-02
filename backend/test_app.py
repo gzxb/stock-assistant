@@ -20,14 +20,22 @@ class AppTests(unittest.TestCase):
         self.assertEqual(self.post('portfolio/confirm',{'token':p['token']}).status_code,400)
         with TestClient(create_app(self.temp.name)) as second:
             self.assertEqual(second.get('/api/portfolio').json()['snapshot']['positions'][0]['code'],'000001')
-    def test_negative_duplicate_nonfinite_rejected(self):
-        for cash in ('-1','NaN','Infinity'):
-            self.assertEqual(self.post('portfolio/preview',dict(self.body,cash=cash)).status_code,400)
+    def test_duplicate_positions_rejected(self):
         self.assertEqual(self.post('portfolio/preview',dict(self.body,positions=self.body['positions']*2)).status_code,400)
     def test_old_preview_invalid(self):
         a=self.post('portfolio/preview',self.body).json();b=self.post('portfolio/preview',self.body).json()
         self.post('portfolio/confirm',{'token':a['token']})
         self.assertEqual(self.post('portfolio/confirm',{'token':b['token']}).status_code,400)
+    def test_retired_alert_can_be_disabled(self):
+        import sqlite3
+        with sqlite3.connect(Path(self.temp.name)/'app.db') as c:
+            c.execute('INSERT INTO alert_rules VALUES (?,?,?,?,?,?,?,?,?)',('retired','SZ','stock','000001','已清仓证券','above','11',1,0))
+        current=self.client.get('/api/alerts').json()
+        self.assertTrue(any(a['code']=='000001' for a in current['securities']))
+        rule=current['rules'][0];rule['enabled']=False
+        saved=self.post('alerts/rules',dict(rules=[rule]))
+        self.assertEqual(saved.status_code,200,saved.text)
+        self.assertFalse(saved.json()['rules'][0]['enabled'])
     def test_origin_protection(self):
         self.assertEqual(self.client.post('/api/model',json={}).status_code,403)
         self.assertEqual(self.client.post('/api/model',json={},headers={**self.headers,'Origin':'https://evil.invalid'}).status_code,403)
@@ -57,7 +65,7 @@ class AppTests(unittest.TestCase):
         self.assertNotEqual(rows[0]['record_id'],rows[1]['record_id'])
         self.assertNotIn('id',rows[0])
         self.assertEqual(self.client.get('/api/portfolio').json()['snapshot']['positions'][0]['quantity'],'102')
-    def test_legacy_broker_reference_not_stored(self):
+    def test_extra_transaction_fields_not_stored(self):
         import sqlite3,json
         opening=self.post('portfolio/preview',self.body).json()
         self.post('portfolio/confirm',{'token':opening['token']})
@@ -84,11 +92,36 @@ class AppTests(unittest.TestCase):
         preview=self.post('transactions/preview',event)
         self.assertEqual(preview.status_code,200,preview.text)
         self.post('transactions/confirm',{'token':preview.json()['token']})
-        self.assertEqual(self.client.get('/api/funds-estimate').json(),estimate)
+        current=self.client.get('/api/funds-estimate').json()
+        self.assertEqual(current['amount'],estimate['amount'])
+        self.assertEqual(current['updated_at'],estimate['updated_at'])
+        self.assertFalse(current['confirmed'])
+        self.assertEqual(current['confirmation_status'],'changed')
         with TestClient(create_app(self.temp.name)) as client:
-            self.assertEqual(client.get('/api/funds-estimate').json(),estimate)
+            self.assertEqual(client.get('/api/funds-estimate').json(),current)
         for bad in ('-1','NaN','Infinity',''):
             self.assertEqual(self.post('funds-estimate',{'amount':bad}).status_code,400)
+    def test_unconfirmed_cash_and_stale_form(self):
+        import sqlite3,json
+        absent=self.client.get('/api/funds-estimate').json()
+        self.assertEqual(absent['confirmation_status'],'missing')
+        with sqlite3.connect(Path(self.temp.name)/'app.db') as c:
+            c.execute("INSERT OR REPLACE INTO settings VALUES ('funds_estimate',?)",(json.dumps(dict(amount='50000',updated_at='2026-11-02T13:35:02+08:00',transaction_version=None)),))
+        unconfirmed=self.client.get('/api/funds-estimate').json()
+        self.assertEqual(unconfirmed['confirmation_status'],'unconfirmed')
+        self.assertNotIn('交易记录已变化',unconfirmed['confirmation_note'])
+        self.assertFalse(unconfirmed['confirmed'])
+        stale=self.post('funds-estimate',dict(amount='50000',expected_transaction_version='stale'))
+        self.assertEqual(stale.status_code,400)
+        self.assertEqual(self.client.get('/api/funds-estimate').json(),unconfirmed)
+        saved=self.post('funds-estimate',dict(amount=unconfirmed['amount'],expected_transaction_version=unconfirmed['current_transaction_version'])).json()
+        self.assertTrue(saved['confirmed'])
+        self.assertEqual(saved['amount'],'50000')
+        self.assertEqual(saved,self.client.get('/api/funds-estimate').json())
+        self.assertEqual(saved,self.client.get('/api/investment').json()['cash'])
+        # Zero remains a valid explicit cash balance.
+        zero=self.post('funds-estimate',dict(amount='0')).json()
+        self.assertTrue(zero['confirmed'])
     def test_fund_positions_are_independent_and_lookup_saved_name(self):
         from unittest.mock import patch
         import httpx
@@ -123,6 +156,24 @@ class AppTests(unittest.TestCase):
         self.assertEqual(result['unit_nav'],'1.2345')
         self.assertEqual(result['nav_date'],'2026-11-01')
         self.assertEqual(self.client.get('/api/fund-positions').json(),[])
+
+    def test_edit_single_fund_preserves_other_positions_and_checks_stale_edit(self):
+        first=dict(code='000471',name='测试基金',category='equity',units='12.345678',total_cost='100.50')
+        second=dict(code='004451',name='另一只基金',category='bond',units='200',total_cost='210')
+        self.post('fund-positions',dict(positions=[first,second]))
+        before=self.client.get('/api/portfolio').json()
+        response=self.post('fund-positions/000471',dict(units='15.12345678',total_cost='123.4567',category='bond',expected_position=first))
+        self.assertEqual(response.status_code,200,response.text)
+        saved=response.json()
+        self.assertEqual(saved,{**first,'units':'15.12345678','total_cost':'123.4567','category':'bond'})
+        self.assertEqual(self.client.get('/api/fund-positions').json(),[saved,second])
+        self.assertEqual(self.client.get('/api/portfolio').json(),before)
+        stale=self.post('fund-positions/000471',dict(units='20',expected_position=first))
+        self.assertEqual(stale.status_code,400);self.assertIn('其他页面更新',stale.json()['detail'])
+        for invalid in ('0','-1','NaN'):
+            self.assertEqual(self.post('fund-positions/000471',dict(units=invalid,expected_position=saved)).status_code,400)
+        self.assertEqual(self.post('fund-positions/999999',dict(units='10',expected_position=first)).status_code,400)
+        self.assertEqual(self.client.get('/api/fund-positions').json(),[saved,second])
     def test_supplementary_tax_and_removed_cash_transfers(self):
         opening=self.post('portfolio/preview',self.body).json()
         self.post('portfolio/confirm',{'token':opening['token']})
@@ -133,74 +184,5 @@ class AppTests(unittest.TestCase):
         self.assertEqual(r.json()['settlement']['net'],'8')
         for action in ('deposit','withdraw'):
             self.assertEqual(self.post('transactions/preview',dict(event,action=action)).status_code,400)
-
-class StrategyAllocationTests(unittest.TestCase):
-    class Request:
-        def __init__(self,body): self.body=body
-        async def json(self): return self.body
-
-    def setUp(self):
-        import json,sqlite3
-        self.temp=tempfile.TemporaryDirectory(dir=Path(__file__).parent.parent)
-        self.app=create_app(self.temp.name)
-        self.endpoints={(route.path,method):route.endpoint for route in self.app.routes
-                         if route.path in ('/api/portfolio','/api/strategy-allocations','/api/fund-positions')
-                         for method in route.methods}
-        snapshot={'date':'2026-10-30','positions':[
-            dict(market='SZ',kind='stock',code='000001',name='样例',quantity='100',unit_cost='10.20')
-        ]}
-        fund=dict(code='110022',name='测试基金',category='equity',units='12.5000',total_cost='100.50')
-        with sqlite3.connect(Path(self.temp.name)/'app.db') as connection:
-            connection.execute('INSERT INTO snapshots(body) VALUES (?)',(json.dumps(snapshot),))
-            connection.execute('INSERT INTO fund_positions VALUES (?,?)',(fund['code'],json.dumps(fund)))
-
-    def tearDown(self): self.temp.cleanup()
-
-    def invoke(self,coroutine):
-        try: coroutine.send(None)
-        except StopIteration as completed: return completed.value
-        self.fail('策略端点出现了需要外部事件循环的异步等待')
-
-    def save(self,allocations):
-        return self.invoke(self.endpoints[('/api/strategy-allocations','POST')](self.Request({'allocations':allocations})))
-
-    def test_stock_and_fund_allocations_preserve_ledger(self):
-        assets=self.endpoints[('/api/strategy-allocations','GET')]()
-        stock=next(item for item in assets if item['kind']=='stock')
-        fund=next(item for item in assets if item['kind']=='fund')
-        saved=self.save([
-            dict(market=stock['market'],kind=stock['kind'],code=stock['code'],strategies=[
-                {'strategy':'long_term','quantity':'40'},{'strategy':'swing','quantity':'20'}]),
-            dict(market=fund['market'],kind=fund['kind'],code=fund['code'],strategies=[
-                {'strategy':'long_term','quantity':'5.25'}])
-        ])
-        by_code={item['code']:item for item in saved}
-        self.assertEqual(by_code['000001']['assigned_quantity'],'60')
-        self.assertEqual(by_code['000001']['unassigned_quantity'],'40')
-        self.assertEqual(by_code['110022']['unassigned_quantity'],'7.2500')
-        self.assertEqual(self.endpoints[('/api/portfolio','GET')]()['snapshot']['positions'][0]['quantity'],'100')
-
-    def test_invalid_duplicate_and_stale_allocations_are_rejected(self):
-        all_assets=self.endpoints[('/api/strategy-allocations','GET')]()
-        asset=all_assets[0]
-        base=dict(market=asset['market'],kind=asset['kind'],code=asset['code'])
-        invalid=[
-            [dict(strategy='long_term',quantity='100.01')],
-            [dict(strategy='long_term',quantity='-1')],
-            [dict(strategy='long_term',quantity='NaN')],
-            [dict(strategy='other',quantity='1')],
-            [dict(strategy='long_term',quantity='1'),dict(strategy='long_term',quantity='2')],
-            [None],
-        ]
-        for strategies in invalid:
-            with self.subTest(strategies=strategies),self.assertRaises(ValueError):
-                self.save([dict(base,strategies=strategies)])
-        with self.assertRaises(ValueError): self.save([None])
-        with self.assertRaises(ValueError): self.save([dict(base,strategies=[]),dict(base,strategies=[])])
-        with self.assertRaises(ValueError): self.save([dict(base,code='999999',strategies=[])])
-        empty=[dict(market=item['market'],kind=item['kind'],code=item['code'],strategies=[])
-               for item in all_assets]
-        self.assertEqual(next(item for item in self.save(empty) if item['code']==asset['code'])['assigned_quantity'],'0')
-
 
 if __name__=='__main__': unittest.main()

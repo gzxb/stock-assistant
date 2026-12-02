@@ -19,9 +19,11 @@ from fastapi.responses import FileResponse, JSONResponse
 from starlette.background import BackgroundTask
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
-from transactions import apply_transaction, replay
+from transactions import replay
+from storage_schema import VERSION as STORAGE_VERSION, validate as validate_storage
 from research import daily_history
-from research_sources import BENCHMARKS, collect as collect_research, relative_performance, overlaps, model_evidence
+from execution_prices import load as execution_prices
+from research_sources import BENCHMARKS, collect as collect_research, relative_performance, overlaps
 from evidence_quality import coverage as evidence_coverage
 from trading_calendar import TradingCalendar
 
@@ -65,7 +67,7 @@ def stock_quote(code, market):
 def eastmoney_stock_quote(code, market):
     secid=('1.' if market=='SH' else '0.')+code
     response=httpx.get('https://push2.eastmoney.com/api/qt/stock/get',params={
-        'secid':secid,'fields':'f43,f57,f58,f60,f169,f170,f86','fltt':'2'
+        'secid':secid,'fields':'f43,f47,f51,f52,f57,f58,f60,f169,f170,f86','fltt':'2'
     },timeout=8,headers={'User-Agent':'Mozilla/5.0'})
     response.raise_for_status()
     data=response.json().get('data')
@@ -82,6 +84,7 @@ def eastmoney_stock_quote(code, market):
         source_time=datetime.fromtimestamp(value,timezone(timedelta(hours=8))).isoformat()
     return dict(code=code,name=data.get('f58') or '',price=format(price,'f'),
                 previous_close=data.get('f60'),change_pct=data.get('f170'),
+                session_volume=data.get('f47'),limit_up=data.get('f51'),limit_down=data.get('f52'),
                 source='东方财富',source_time=source_time,
                 retrieved_at=shanghai_now().isoformat())
 
@@ -102,6 +105,8 @@ def tencent_stock_quote(code, market):
     stamp=datetime.strptime(fields[30],'%Y%m%d%H%M%S').replace(tzinfo=timezone(timedelta(hours=8)))
     return dict(code=code,name=fields[1],price=format(price,'f'),
                 previous_close=format(previous_close,'f'),change_pct=format(change_pct,'f'),
+                session_volume=fields[6] if len(fields)>6 else None,
+                limit_up=fields[47] if len(fields)>48 else None,limit_down=fields[48] if len(fields)>48 else None,
                 source='腾讯行情',source_time=stamp.isoformat(),retrieved_at=shanghai_now().isoformat())
 
 def fund_quote(code):
@@ -127,6 +132,11 @@ def extract_model_text(payload):
     choices=payload.get('choices') if isinstance(payload,dict) else None
     if not choices or not isinstance(choices[0],dict):
         raise ValueError('模型响应缺少 choices')
+    finish=choices[0].get('finish_reason')
+    if finish in ('length','max_tokens'):
+        raise AnalysisRequestError('模型输出达到长度上限，结果不完整；请重试失败阶段')
+    if finish=='content_filter':
+        raise AnalysisRequestError('模型服务未提供完整结果；请检查模型服务的响应限制')
     message=choices[0].get('message') or {}
     content=message.get('content')
     if isinstance(content,str) and content.strip():
@@ -164,6 +174,10 @@ async def request_analysis_model(config, messages):
         raise AnalysisRequestError('模型响应超时，可以稍后重试',retryable=True)
     except httpx.ConnectError:
         raise AnalysisRequestError('无法连接模型服务，请检查网络、证书和代理设置',retryable=True)
+    except httpx.TimeoutException:
+        raise AnalysisRequestError('模型服务网络传输超时，可以稍后重试',retryable=True)
+    except (httpx.NetworkError,httpx.RemoteProtocolError):
+        raise AnalysisRequestError('与模型服务的连接中断，可以稍后重试',retryable=True)
     except (ValueError,KeyError,TypeError):
         raise AnalysisRequestError('模型响应格式无法识别，请检查接口协议')
     except Exception:
@@ -227,10 +241,10 @@ def normalize(body):
         cost=None if total is None else str(Decimal(total)/Decimal(quantity))
         rows.append(dict(market=market,kind=kind,code=code,name=str(r.get('name',''))[:80],
                          quantity=quantity,unit_cost=cost,total_cost=total,cost_mode=mode,
-                         cost_basis='legacy_diluted' if r.get('cost_basis')=='legacy_diluted' else 'user_declared'))
+                         cost_basis='broker_diluted' if r.get('cost_basis')=='broker_diluted' else 'user_declared'))
     if len(rows)>500:
         raise ValueError('最多 500 条持仓')
-    return dict(date=day.isoformat(),cash=number(body.get('cash','0')),positions=rows,history_complete=False)
+    return dict(date=day.isoformat(),cash=None,cash_flow='0',positions=rows,history_complete=False)
 
 def normalize_fund_positions(body):
     categories={'equity','bond','money','gold','other'}
@@ -255,22 +269,19 @@ def create_app(data_dir=None):
     runtime.mkdir(parents=True,exist_ok=True)
     def db(): return sqlite3.connect(runtime/'app.db',factory=ClosingConnection)
     with db() as c:
+        if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' LIMIT 1").fetchone():
+            validate_storage(c)
         c.executescript('CREATE TABLE IF NOT EXISTS settings(id TEXT PRIMARY KEY,body TEXT);'
                        'CREATE TABLE IF NOT EXISTS snapshots(id INTEGER PRIMARY KEY,body TEXT);'
                        'CREATE TABLE IF NOT EXISTS previews(token TEXT PRIMARY KEY,revision INTEGER,body TEXT);')
         c.executescript('CREATE TABLE IF NOT EXISTS transactions(id TEXT PRIMARY KEY,body TEXT);'
                        'CREATE TABLE IF NOT EXISTS trade_previews(token TEXT PRIMARY KEY,revision INTEGER,event TEXT,body TEXT);')
-        c.execute('CREATE TABLE IF NOT EXISTS imported_history(id TEXT PRIMARY KEY,body TEXT)')
         c.execute('CREATE TABLE IF NOT EXISTS transaction_changes(id INTEGER PRIMARY KEY,changed_at TEXT,operation TEXT,record_id TEXT,before_body TEXT,after_body TEXT)')
         c.execute('CREATE TABLE IF NOT EXISTS fund_positions(code TEXT PRIMARY KEY,body TEXT)')
         c.execute('''CREATE TABLE IF NOT EXISTS holding_strategies(
             market TEXT NOT NULL, kind TEXT NOT NULL, code TEXT NOT NULL,
             strategy TEXT NOT NULL, exit_plan TEXT NOT NULL, note TEXT NOT NULL,
             PRIMARY KEY(market,kind,code))''')
-        c.execute('''CREATE TABLE IF NOT EXISTS strategy_allocations(
-            market TEXT NOT NULL, kind TEXT NOT NULL, code TEXT NOT NULL,
-            strategy TEXT NOT NULL, quantity TEXT NOT NULL,
-            PRIMARY KEY(market,kind,code,strategy))''')
         c.execute('''CREATE TABLE IF NOT EXISTS recap_runs(
             run_date TEXT PRIMARY KEY, record_id TEXT NOT NULL, scheduled_at TEXT NOT NULL)''')
         c.execute('''CREATE TABLE IF NOT EXISTS analyses(
@@ -278,9 +289,6 @@ def create_app(data_dir=None):
             security TEXT, requested_at TEXT NOT NULL, started_at TEXT, finished_at TEXT,
             model TEXT NOT NULL, base_url TEXT NOT NULL, input_json TEXT, result TEXT, error TEXT,
             actual_model TEXT, purpose TEXT NOT NULL DEFAULT 'analysis')''')
-        analysis_columns={row[1] for row in c.execute('PRAGMA table_info(analyses)')}
-        if 'purpose' not in analysis_columns:
-            c.execute("ALTER TABLE analyses ADD COLUMN purpose TEXT NOT NULL DEFAULT 'analysis'")
         c.execute('''CREATE TABLE IF NOT EXISTS alert_rules(
             id TEXT PRIMARY KEY, market TEXT NOT NULL, kind TEXT NOT NULL, code TEXT NOT NULL,
             name TEXT NOT NULL, direction TEXT NOT NULL, threshold TEXT NOT NULL,
@@ -291,11 +299,7 @@ def create_app(data_dir=None):
             direction TEXT NOT NULL, threshold TEXT NOT NULL, acknowledged_at TEXT)''')
         c.execute("UPDATE analyses SET status='interrupted',finished_at=?,error='服务重启前分析未完成' WHERE status IN ('queued','collecting','analyzing')",
                   (shanghai_now().isoformat(),))
-        for code, body in c.execute('SELECT code,body FROM fund_positions').fetchall():
-            position=json.loads(body)
-            if 'current_value' in position:
-                position.pop('current_value')
-                c.execute('UPDATE fund_positions SET body=? WHERE code=?',(json.dumps(position,ensure_ascii=False),code))
+        c.execute('PRAGMA user_version='+str(STORAGE_VERSION))
     app=FastAPI(title='持序 · 本地股票助手')
     app.add_middleware(TrustedHostMiddleware,allowed_hosts=['127.0.0.1','localhost','testserver'])
     @app.middleware('http')
@@ -308,6 +312,12 @@ def create_app(data_dir=None):
     @app.exception_handler(ValueError)
     async def invalid(request,exc): return JSONResponse({'detail':str(exc)},status_code=400)
     analysis_tasks={}
+    model_slots=None
+    async def shared_model_request(config,messages):
+        nonlocal model_slots
+        if model_slots is None:model_slots=asyncio.Semaphore(2)
+        async with model_slots:
+            return await request_analysis_model(config,messages)
     alert_monitor={'running':False,'last_cycle_at':None,'last_error_count':0}
     alert_task=None
     recap_monitor={'running':False,'last_check_at':None,'last_error':None}
@@ -359,8 +369,11 @@ def create_app(data_dir=None):
                     for rule in alert_rules():
                         if not rule['enabled'] or rule['kind'] not in ('stock','etf') or rule['market'] not in ('SH','SZ'):
                             continue
+                        if not action_features['alert_valid'](rule):continue
                         try:
                             quote=await asyncio.to_thread(stock_quote,rule['code'],rule['market'])
+                            if not action_features['alert_valid'](rule):continue
+                            if not action_features['alert_quote_valid'](rule,quote):continue
                             stamp=quote.get('source_time')
                             if not stamp:continue
                             source_time=datetime.fromisoformat(stamp)
@@ -539,22 +552,39 @@ def create_app(data_dir=None):
             row=c.execute('SELECT id,body FROM snapshots ORDER BY id DESC LIMIT 1').fetchone()
             base=c.execute("SELECT body FROM settings WHERE id='ledger_opening'").fetchone()
             if base:
-                opening=json.loads(base[0]);opening['cash_unconfirmed']=True
+                opening=json.loads(base[0])
                 state=replay(opening,[json.loads(r[0]) for r in c.execute('SELECT body FROM transactions ORDER BY rowid')])
                 return dict(revision=row[0] if row else 0,snapshot=state)
-        return dict(revision=row[0],snapshot=json.loads(row[1])) if row else dict(revision=0,snapshot=None)
+        if row:raise ValueError('持仓起点缺失，请从完整备份恢复')
+        return dict(revision=0,snapshot=None)
     @app.get('/api/funds-estimate')
     def funds_estimate():
+        from investment import cash_confirmation,digest
         with db() as c:
+            c.execute('BEGIN')
             row=c.execute("SELECT body FROM settings WHERE id='funds_estimate'").fetchone()
-        return json.loads(row[0]) if row else dict(amount=None,updated_at=None)
+            transaction_version=digest(c.execute('SELECT id,body FROM transactions ORDER BY id').fetchall())
+        from fund_execution import cash_guard
+        with db() as c:
+            changed=c.execute("SELECT body FROM settings WHERE id='fund-execution-change'").fetchone()
+        return cash_guard(cash_confirmation(json.loads(row[0]) if row else dict(amount=None,updated_at=None),transaction_version),json.loads(changed[0]) if changed else None)
     @app.post('/api/funds-estimate')
     async def save_funds_estimate(request:Request):
         body=await request.json()
-        result=dict(amount=number(body.get('amount','')),updated_at=datetime.now(timezone(timedelta(hours=8))).isoformat())
+        from investment import digest,cash_confirmation
+        amount=number(body.get('amount',''))
         with db() as c:
+            c.execute('BEGIN IMMEDIATE')
+            transaction_version=digest(c.execute('SELECT id,body FROM transactions ORDER BY id').fetchall())
+            if 'expected_transaction_version' in body and body['expected_transaction_version']!=transaction_version:
+                raise ValueError('核对期间交易记录又有变化，请重新打开持仓与资金页，核对余额后保存。')
+            change=c.execute("SELECT body FROM settings WHERE id='fund-execution-change'").fetchone()
+            execution_version=json.loads(change[0]).get('version') if change else None
+            if 'expected_fund_execution_version' in body and body['expected_fund_execution_version']!=execution_version:
+                raise ValueError('核对期间基金执行金额有变化，请重新读取资金并核对后保存。')
+            result=dict(amount=amount,updated_at=shanghai_now().isoformat(),transaction_version=transaction_version,fund_execution_version=execution_version)
             c.execute("INSERT OR REPLACE INTO settings VALUES ('funds_estimate',?)",(json.dumps(result),))
-        return result
+        return funds_estimate()
     @app.get('/api/fund-positions')
     def fund_positions():
         with db() as c:
@@ -586,13 +616,7 @@ def create_app(data_dir=None):
         for asset in strategy_assets():
             plan=dict(saved.get((asset['market'],asset['kind'],asset['code']),
                       dict(strategy='pending',exit_plan='none',note='')))
-            needs_review=False
-            if asset['kind'] in ('fund','etf'):
-                if plan['strategy'] not in ('pending','defensive','broad_market','overseas','sector'):
-                    plan['strategy']='pending';needs_review=True
-                if plan['exit_plan'] not in ('none','maintain','observe','redeem'):
-                    plan['exit_plan']='none';needs_review=True
-            result.append(dict(**asset,**plan,needs_review=needs_review))
+            result.append(dict(**asset,**plan))
         return result
 
     @app.post('/api/holding-strategies')
@@ -610,7 +634,7 @@ def create_app(data_dir=None):
             strategy=entry.get('strategy');exit_plan=entry.get('exit_plan');note=entry.get('note','')
             is_fund=key[1] in ('fund','etf')
             strategies=('pending','defensive','broad_market','overseas','sector') if is_fund else ('pending','long_term','swing','short_term','exit')
-            plans=('none','maintain','observe','redeem') if is_fund else ('none','break_even')
+            plans=('none','maintain','observe','redeem') if is_fund else ('none','break_even','swing_recovery')
             if strategy not in strategies:raise ValueError('请选择基金配置用途' if is_fund else '请选择一个持仓策略')
             if exit_plan not in plans:raise ValueError('调整或退出计划无效')
             if not isinstance(note,str) or len(note)>1000:raise ValueError('持有理由最多 1000 字')
@@ -620,60 +644,6 @@ def create_app(data_dir=None):
             c.executemany('INSERT OR REPLACE INTO holding_strategies VALUES (?,?,?,?,?,?)',normalized)
         return get_holding_strategies()
 
-    @app.get('/api/strategy-allocations')
-    def get_strategy_allocations():
-        assets=strategy_assets()
-        with db() as c:
-            rows=c.execute('SELECT market,kind,code,strategy,quantity FROM strategy_allocations ORDER BY market,kind,code,strategy').fetchall()
-        by_asset={}
-        for market,kind,code,strategy,quantity in rows:
-            by_asset.setdefault((market,kind,code),[]).append(dict(strategy=strategy,quantity=quantity))
-        result=[]
-        for asset in assets:
-            assigned= sum((Decimal(row['quantity']) for row in by_asset.get((asset['market'],asset['kind'],asset['code']),[])),Decimal('0'))
-            actual=Decimal(asset['quantity'])
-            result.append(dict(**asset,strategies=by_asset.get((asset['market'],asset['kind'],asset['code']),[]),
-                               assigned_quantity=str(assigned),
-                               unassigned_quantity=str(max(actual-assigned,Decimal('0'))),
-                               overallocated=assigned>actual))
-        return result
-
-    @app.post('/api/strategy-allocations')
-    async def save_strategy_allocations(request:Request):
-        body=await request.json()
-        current={(a['market'],a['kind'],a['code']):a for a in strategy_assets()}
-        entries=body.get('allocations',[])
-        if not isinstance(entries,list):raise ValueError('策略分配格式无效')
-        allowed={'long_term','swing','short_term'}
-        normalized=[];seen_assets=set()
-        for entry in entries:
-            if not isinstance(entry,dict):raise ValueError('策略分配格式无效')
-            key=(entry.get('market'),entry.get('kind'),str(entry.get('code','')))
-            asset=current.get(key)
-            if asset is None:raise ValueError('策略分配包含已不在持仓中的证券，请刷新页面')
-            if key in seen_assets:raise ValueError('同一证券不能重复提交')
-            seen_assets.add(key)
-            strategies=entry.get('strategies',[])
-            if not isinstance(strategies,list):raise ValueError('策略份额格式无效')
-            seen_strategies=set();assigned=Decimal('0')
-            for item in strategies:
-                if not isinstance(item,dict):raise ValueError('策略份额格式无效')
-                strategy=item.get('strategy')
-                if strategy not in allowed:raise ValueError('请选择长期、波段或短期策略')
-                if strategy in seen_strategies:raise ValueError('同一证券的策略不能重复')
-                seen_strategies.add(strategy)
-                quantity=Decimal(number(item.get('quantity','0'),True))
-                if quantity<=0:raise ValueError('策略份额必须大于零；空份额请留空')
-                assigned+=quantity
-                normalized.append((key[0],key[1],key[2],strategy,str(quantity)))
-            if assigned>Decimal(asset['quantity']):
-                raise ValueError(f"{asset['name'] or asset['code']} 的策略分配超过当前持仓数量")
-        if seen_assets!=set(current):raise ValueError('持仓列表已变化，请刷新后再保存策略分配')
-        with db() as c:
-            c.execute('BEGIN IMMEDIATE')
-            c.execute('DELETE FROM strategy_allocations')
-            c.executemany('INSERT INTO strategy_allocations VALUES (?,?,?,?,?)',normalized)
-        return get_strategy_allocations()
     @app.post('/api/fund-positions')
     async def save_fund_positions(request:Request):
         try: rows=normalize_fund_positions(await request.json())
@@ -683,6 +653,22 @@ def create_app(data_dir=None):
             c.execute('DELETE FROM fund_positions')
             c.executemany('INSERT INTO fund_positions VALUES (?,?)',[(row['code'],json.dumps(row,ensure_ascii=False)) for row in rows])
         return rows
+    @app.post('/api/fund-positions/{code}')
+    async def update_fund_position(code:str,request:Request):
+        body=await request.json()
+        if not isinstance(body,dict) or not isinstance(body.get('expected_position'),dict):
+            raise ValueError('请重新打开基金持仓编辑后保存')
+        expected=body['expected_position']
+        with db() as c:
+            c.execute('BEGIN IMMEDIATE')
+            stored=c.execute('SELECT body FROM fund_positions WHERE code=?',(code,)).fetchone()
+            if not stored:raise ValueError('该基金持仓已不存在，请重新读取持仓')
+            current=json.loads(stored[0])
+            if current!=expected:raise ValueError('该基金持仓已在其他页面更新，请取消编辑并重新读取后修改')
+            updated={**current,**{field:body[field] for field in ('units','total_cost','category') if field in body}}
+            row=normalize_fund_positions(dict(positions=[updated]))[0]
+            c.execute('UPDATE fund_positions SET body=? WHERE code=?',(json.dumps(row,ensure_ascii=False),code))
+        return row
     @app.get('/api/funds/name')
     def fund_name(code:str):
         code=str(code).strip()
@@ -896,6 +882,8 @@ def create_app(data_dir=None):
                     'daily_bars_status':{a['code']:dict(end_date=a.get('daily_history',{}).get('end_date'),current_day_complete=a.get('daily_history',{}).get('end_date')==day) for a in evidence['assets'] if a['kind']=='stock'},
                     'timing_note':'16:00前不采用当日完整日线；即使之后采集，也以各标的日线实际结束日期为准。未齐时为阶段性复盘，不把旧指标当今日确认。',
                     'previous_recap_scope':'上次模型判断仅供比较；观察事项须由当前证据核对，不推断条件已满足。'}
+            evidence['operation_context']=action_features['context']()
+            evidence['decision_framework']=action_features['framework'](evidence)
             update_analysis(record_id,status='analyzing',input_json=json.dumps(evidence,ensure_ascii=False),error=None)
             system=('你是个人投资研究助手。请基于用户提供的持仓和行情证据分析，区分已知事实、推断与未知信息；'
                     'daily_history 为前复权完整日线与程序计算指标，保留开始和结束日期；盘中不含当天未完成日线。'
@@ -932,7 +920,10 @@ def create_app(data_dir=None):
                     'swing 为波段，short_term 为短期；这是用户计划，不等于适配性结论。逐只给出主要策略建议、依据、需要观察的条件，'
                     '证据不足保留待评估，不得仅凭盈亏或单次报价强行分类。用户希望不适合这三种策略的标的考虑回本退出；'
                     'exit_plan=break_even 表示该标的已设回本退出意向。应区分不适合持有与尚无足够证据判断，'
+                    'exit_plan=swing_recovery表示希望保留底仓、用原持仓部分波段降低净投入。逐只评估适配性、机动份额、反弹减持与回落接回条件、双边费用、停止条件和复查期限。证据不足明确待观察事项；重大风险不适合时解释原因。接回须成交后重新确认行情与资金，不自动承诺买回，不扩大原持仓或追加摊低成本。'
                     '回本是退出目标而非继续持有的理由，不保证价格回本；分析等待期间的风险和提前退出条件，不自动下单或改写策略。'
+                    '考虑退出不等于立即全额卖出；比较现在退出、等待反弹或回本、先部分减持及留现金。若不等回本须说明当前风险为何值得提前承担实现亏损；'
+                    '不能确定后续必跌或卖后能更低买回。若以换仓为由，必须有具体替代标的研究和相对留现金的比较，缺失应明确未完成。'
                     '基金及ETF作为股票组合的补充，不套用股票的长期、短期、波段或回本退出分类。fund_allocation.purpose 中 pending 为待评估、'
                     'defensive 为稳健配置、broad_market 为宽基配置、overseas 为海外分散、sector 为行业补充；adjustment 中 none 为待评估、'
                     'maintain 为继续配置、observe 为观察、redeem 为考虑赎回或卖出。这些是用户用途和计划，不是基金实际属性的证明。'
@@ -960,7 +951,7 @@ def create_app(data_dir=None):
                 prior=c.execute('SELECT input_json FROM analyses WHERE id<>? AND model=? AND base_url=? AND requested_at>=? AND input_json IS NOT NULL ORDER BY requested_at DESC LIMIT 10',
                     (record_id,model_config['model'],model_config['base_url'],(shanghai_now()-timedelta(hours=6)).isoformat())).fetchall()
             for row in prior:reusable.extend(json.loads(row[0]).get('analysis_pipeline',{}).get('stages',[]))
-            result,actual_model=await analyze(evidence,model_config,system,task,request_analysis_model,persist_pipeline,reusable)
+            result,actual_model=await analyze(evidence,model_config,system,task,shared_model_request,persist_pipeline,reusable)
             update_analysis(record_id,status='completed',finished_at=shanghai_now().isoformat(),result=result,
                             actual_model=actual_model,error=None)
         except asyncio.CancelledError:
@@ -1013,11 +1004,9 @@ def create_app(data_dir=None):
             Path(path).write_bytes(payload)
             with sqlite3.connect(path,factory=ClosingConnection) as source:
                 check=source.execute('PRAGMA integrity_check').fetchone()
-                tables={row[0] for row in source.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-                required={'settings','snapshots','transactions','analyses','holding_strategies','fund_positions',
-                          'alert_rules','alert_events','recap_runs','previews','trade_previews','imported_history','transaction_changes','strategy_allocations'}
-                if not check or check[0]!='ok' or not required.issubset(tables):
+                if not check or check[0]!='ok':
                     raise ValueError('备份文件无效或不属于本地股票助手')
+                validate_storage(source)
                 backup_dir=runtime/'backups'
                 backup_dir.mkdir(exist_ok=True)
                 fallback=backup_dir/('before-restore-'+shanghai_now().strftime('%Y%m%d-%H%M%S-%f')+'.db')
@@ -1038,7 +1027,10 @@ def create_app(data_dir=None):
                              'FROM alert_events ORDER BY triggered_at DESC LIMIT 100').fetchall()
         history=[dict(id=r[0],rule_id=r[1],triggered_at=r[2],price=r[3],source_time=r[4],name=r[5],code=r[6],
                       direction=r[7],threshold=r[8],acknowledged=bool(r[9])) for r in events]
-        return dict(status=alert_status(),rules=alert_rules(),events=history)
+        _,current=analysis_assets()
+        options={tuple(a[k] for k in ('market','kind','code')):a for a in alert_rules()+current+action_features['alert_assets']()}
+        return dict(status=alert_status(),rules=alert_rules(),events=history,
+            securities=[dict(market=a['market'],kind=a['kind'],code=a['code'],name=a['name'],key='|'.join((a['market'],a['kind'],a['code']))) for a in options.values()])
 
     @app.post('/api/alerts/rules')
     async def save_alert_rules(request:Request):
@@ -1046,13 +1038,19 @@ def create_app(data_dir=None):
         rows=body.get('rules')
         if not isinstance(rows,list) or len(rows)>300:raise ValueError('提醒规则格式无效')
         _,assets=analysis_assets()
+        assets=assets+action_features['alert_assets']()
         available={(x['market'],x['kind'],x['code']):x for x in assets}
+        existing={r['id']:r for r in alert_rules()}
         normalized=[]
         unique_rules=set()
         for item in rows:
             if not isinstance(item,dict):raise ValueError('提醒规则格式无效')
             key=(item.get('market'),item.get('kind'),str(item.get('code','')))
             asset=available.get(key)
+            if not asset and item.get('enabled') is False:
+                old_rule=existing.get(str(item.get('id','')))
+                if old_rule and key==tuple(old_rule[k] for k in ('market','kind','code')):
+                    asset=old_rule
             if not asset or key[0] not in ('SH','SZ') or key[1] not in ('stock','etf'):
                 raise ValueError('盘中提醒只支持当前持仓中的沪深股票和 ETF')
             direction=item.get('direction')
@@ -1182,10 +1180,8 @@ def create_app(data_dir=None):
     @app.get('/api/transactions')
     def trades():
         with db() as c:
-            current=[dict({k:v for k,v in json.loads(r[1]).items() if k!='id'},record_id=r[0])
+            rows=[dict(json.loads(r[1]),record_id=r[0])
                     for r in c.execute('SELECT id,body FROM transactions ORDER BY rowid DESC')]
-            archived=[dict(json.loads(r[1]),record_id=r[0],archived=True) for r in c.execute('SELECT id,body FROM imported_history ORDER BY rowid DESC')]
-            rows=current+archived
             names={(r.get('market'),r.get('kind'),r.get('code')):r['name'] for r in reversed(rows) if r.get('name')}
             for r in rows:
                 if not r.get('name'):r['name']=names.get((r.get('market'),r.get('kind'),r.get('code')),'')
@@ -1208,11 +1204,8 @@ def create_app(data_dir=None):
             original=next((json.loads(body) for key,body in rows if key==record_id),None)
             if operation!='add' and original is None:raise ValueError('这条交易已不存在，请刷新列表')
             base=c.execute("SELECT body FROM settings WHERE id='ledger_opening'").fetchone()
-            if not base:
-                # Before editable ledgers, each confirmed trade appended exactly one snapshot.
-                base=c.execute('SELECT body FROM snapshots ORDER BY id DESC LIMIT 1 OFFSET ?',(len(rows),)).fetchone()
             if not base:raise ValueError('缺少期初持仓，无法安全重算账本')
-            opening=dict(json.loads(base[0]),cash_unconfirmed=True)
+            opening=json.loads(base[0])
             events=[json.loads(body) for _,body in rows]
             before=replay(opening,events)
             if operation=='update':
@@ -1234,11 +1227,10 @@ def create_app(data_dir=None):
     @app.post('/api/transactions/preview')
     async def trade_preview(request:Request):
         b=await request.json()
-        b.pop('id',None)  # Legacy clients may still send a broker reference; do not store it.
         record_id=b.pop('edit_record_id',None)
         b={k:v for k,v in b.items() if k in ('date','action','market','kind','code','name','quantity','amount','price','amount_mode','fee','tax')}
         try:
-            if b.get('action') in ('deposit','withdraw'):raise ValueError('无需记录资金转入转出，请直接更新可用资金估计')
+            if b.get('action') not in ('buy','sell','dividend','dividend_tax'):raise ValueError('交易类型无效，请选择买入、卖出、现金分红或补缴红利税')
             if b.get('action')=='dividend_tax':
                 b.update(quantity='0',amount='0',fee='0')
             if b.get('action') in ('buy','sell'):
@@ -1256,15 +1248,14 @@ def create_app(data_dir=None):
                 b['market']=market
             b['tax']=number(b.get('tax','0'))
             b['fee']=number(b.get('fee','0'))
-            if b.get('action') in ('buy','sell','dividend','dividend_tax'):
-                normalize(dict(date=b['date'],cash='0',positions=[dict(market=b['market'],kind=b['kind'],code=b['code'],quantity='1')]))
-                if not str(b.get('name','')).strip():
-                    b['name']=security_name(b['code'],b['market'],b['kind'])['name']
+            normalize(dict(date=b['date'],positions=[dict(market=b['market'],kind=b['kind'],code=b['code'],quantity='1')]))
+            if not str(b.get('name','')).strip():
+                b['name']=security_name(b['code'],b['market'],b['kind'])['name']
             result=prepare_trade_change(b,record_id,'update' if record_id else 'add')
         except (KeyError,TypeError):raise ValueError('交易字段不完整')
         gross=Decimal(number(b['amount']))
         charges=Decimal(b['fee'])+Decimal(b['tax'])
-        debit=b['action'] in ('buy','withdraw','dividend_tax')
+        debit=b['action'] in ('buy','dividend_tax')
         net=gross+charges if debit else gross-charges
         return dict(result,
                     settlement=dict(amount=str(gross),fee=b['fee'],tax=b['tax'],net=str(net),direction='实际扣款' if debit else '实际到账'))
@@ -1277,10 +1268,8 @@ def create_app(data_dir=None):
             if not row:raise ValueError('预览失效，请重新检查')
             if row[0]!=c.execute('SELECT COALESCE(MAX(id),0) FROM snapshots').fetchone()[0]:raise ValueError('账本已改变，请重新预览')
             change=json.loads(row[1])
-            if 'operation' not in change:raise ValueError('预览已过期，请重新预览')
             event=change['event'];operation=change['operation']
             record_id=change['record_id'] if operation!='add' else secrets.token_urlsafe(24)
-            if event:event.pop('id',None)
             if operation=='add':c.execute('INSERT INTO transactions VALUES (?,?)',(record_id,json.dumps(event)))
             else:
                 original=c.execute('SELECT body FROM transactions WHERE id=?',(record_id,)).fetchone()
@@ -1294,9 +1283,14 @@ def create_app(data_dir=None):
             c.execute('DELETE FROM trade_previews');c.execute('DELETE FROM previews')
         return dict(snapshot=json.loads(row[2]),operation=operation,record=dict(event,record_id=record_id) if event else None,deleted_id=record_id if operation=='delete' else None)
     from workbench import install as install_workbench
-    install_workbench(app,db,lambda:analysis_assets()[1],read_model)
+    workbench_features=install_workbench(app,db,lambda:analysis_assets()[1],read_model)
     from dashboard import install as install_dashboard
-    install_dashboard(app,db,analysis_assets,stock_quote,fund_quote,shanghai_now,calendar)
+    cached_quote=install_dashboard(app,db,analysis_assets,lambda *args:stock_quote(*args),lambda *args:fund_quote(*args),shanghai_now,calendar)
+    from action_plans import install as install_action_plans
+    action_features=install_action_plans(app,db,analysis_assets,cached_quote,shanghai_now,calendar,read_model,
+        shared_model_request,collect_analysis_input,lambda *args:collect_research(*args),lambda *args:daily_history(*args),analysis_tasks,
+        get_holding_strategies,workbench_features['assessments'],lambda *args:execution_prices(*args))
+    app.state.action_features=action_features
     from operations import install as install_operations
     install_operations(app,db,runtime)
     dist=ROOT/'frontend'/'dist'
@@ -1304,5 +1298,5 @@ def create_app(data_dir=None):
     return app
 
 if __name__=='__main__':
-    import uvicorn
-    uvicorn.run(create_app(),host='127.0.0.1',port=8765)
+    from main import main
+    main()

@@ -7,6 +7,7 @@ from research_sources import model_evidence,now
 from assessments import instruction as assessment_instruction,parse as parse_assessment,render as render_assessment
 from model_errors import AnalysisRequestError
 from evidence_checks import check
+from decision_framework import for_analysis
 
 def compact(value):return json.dumps(value,ensure_ascii=False,separators=(',',':'))
 
@@ -19,6 +20,7 @@ def stable(value):
 async def analyze(evidence,config,system,task,request,persist,reusable=None):
     evidence['consistency_checks']=check(evidence)
     system+=' daily_recap只在当日复盘任务中提供；手动分析缺少该字段是正常情况，不是昨日记录缺失。昨日依据查看daily_basis，区分已有复盘和历史事实档案。数据限制只列影响当前建议的事项，用普通中文说明影响；不要向用户展示内部字段名或把所有未接入能力重复列为待办。'
+    system+=' decision_framework为程序整理的带日期指标，不是新的独立事实。直接股票仓位不等于总权益风险，历史披露情景和未知穿透不能当实时精确仓位。基金按用途比较指数、费用和同区间表现，说明选择高费率基金的理由；净值已反映基金费用，不能重复扣费。长期、波段和短期分别使用质量估值、量价强弱、催化流动性，不用统一分数决定买卖。'
     assets=evidence.get('assets',[])
     snapshot={k:v for k,v in evidence.items() if k not in ('analysis_pipeline','retry_of')}
     state=dict(version=1,status='running',snapshot_sha256=hashlib.sha256(compact(snapshot).encode()).hexdigest(),
@@ -71,6 +73,8 @@ async def analyze(evidence,config,system,task,request,persist,reusable=None):
                 benchmarks=snapshot.get('benchmarks'),fund_overlap=snapshot.get('fund_overlap'),
                 market_context=snapshot.get('market_context'),research_coverage=snapshot.get('research_coverage'),
                 daily_basis=snapshot.get('daily_basis'),analysis_memory=memory,limitations=snapshot.get('limitations')))
+            payload['operation_context']=snapshot.get('operation_context')
+            payload['decision_framework']=for_analysis(snapshot.get('decision_framework',{}),'|'.join(str(assets[0].get(k,'')) for k in ('market','kind','code')) if len(assets)==1 else None)
             prompt=task+'这是日内快速更新。已有评估是此前模型判断，不能当作事实或照抄结论。结合最新行情检查支持、风险、观察与失效条件；说明相对上次研究的变化和未核实事项。研究资料仅在缓存检查间隔内未变，不代表没有新事件。若行情异常或缺少证据，明确要求进一步核查，不据旧结论保证当前建议。'
             asset=assets[0] if len(assets)==1 else None
             if asset:prompt+=assessment_instruction(asset)
@@ -79,7 +83,8 @@ async def analyze(evidence,config,system,task,request,persist,reusable=None):
             state.update(status='partial' if stage.get('assessment_error') else 'completed',finished_at=now());save()
             return stage['result'],stage['actual_model']
         if len(assets)<=1:
-            stage=await call('security','单标的独立分析',model_evidence(snapshot),task+
+            single={**snapshot,'decision_framework':for_analysis(snapshot.get('decision_framework',{}),'|'.join(str(assets[0].get(k,'')) for k in ('market','kind','code')))}
+            stage=await call('security','单标的独立分析',model_evidence(single),task+
                 '只分析当前标的，引用来源日期与链接。'+assessment_instruction(assets[0]),assets[0])
             if stage['status']!='completed':raise ValueError('single failed')
             state.update(status='partial' if stage.get('assessment_error') else 'completed',finished_at=now());save()
@@ -110,6 +115,7 @@ async def analyze(evidence,config,system,task,request,persist,reusable=None):
                 for name,source in data.get('research',{}).items():
                     source['evidence_id']=identity+':'+name
                 payload=model_evidence(dict(captured_at=snapshot['captured_at'],assets=[data],market_summary=excerpt(market),
+                    decision_framework=for_analysis(snapshot.get('decision_framework',{}),'|'.join(str(asset.get(k,'')) for k in ('market','kind','code'))),
                     previous_assessment=archive,
                     daily_basis={**{k:v for k,v in snapshot.get('daily_basis',{}).items() if k not in ('assets','report')},'assets':[a for a in snapshot.get('daily_basis',{}).get('assets',[]) if a.get('key')=='|'.join(str(asset.get(k,'')) for k in ('market','kind','code'))]},
                     holdings_context=snapshot.get('holdings_context'),limitations=snapshot.get('limitations',[])))
@@ -140,6 +146,8 @@ async def analyze(evidence,config,system,task,request,persist,reusable=None):
         payload['benchmarks']=model_evidence(snapshot.get('benchmarks',{}))
         payload['market_context']=model_evidence({k:v for k,v in snapshot.get('market_context',{}).items() if k!='fund_comparisons'})
         payload['daily_basis']=snapshot.get('daily_basis')
+        payload['operation_context']=snapshot.get('operation_context')
+        payload['decision_framework']=for_analysis(snapshot.get('decision_framework',{}))
         payload['research_reuse']=memory
         payload['consistency_checks']=snapshot.get('consistency_checks')
         payload['market_summary']=excerpt(market);payload['security_reports']=[excerpt(r) for r in reports]

@@ -119,15 +119,28 @@ def announcements(code,market):
     return dict(source='东方财富公告索引',url=url,items=items,
         scope='最近20条索引，不是完整公告库；仅取得标题，风险关键词是检索线索，尚未阅读公告正文。')
 
+def select_stock_documents(items):
+    """Balance recent events, financial explanations and risk notices in five slots."""
+    groups = [items[:1],
+              [i for i in items if re.search('季度报告|年度报告|半年度报告|业绩预告|业绩快报',i.get('title',''))],
+              [i for i in items if re.search('经营|业绩说明|投资者关系|调研|减值|审计',i.get('title',''))],
+              [i for i in items if i.get('risk_keywords')],items]
+    selected = []
+    # Give each category a slot before filling remaining capacity by recency.
+    for group in groups[:-1]:
+        candidate = next((item for item in group if item not in selected),None)
+        if candidate is not None:selected.append(candidate)
+    for item in items:
+        if item not in selected:selected.append(item)
+        if len(selected)>=5:break
+    return selected[:5]
+
+
 def announcement_texts(code,market):
     index=collect('announcements',code,market)
     if index['status']!='available':raise ValueError('公告索引不可用')
     items=index['items']
-    # Always include newest; use remaining slots for explicitly flagged titles.
-    selected=items[:1]
-    for item in [i for i in items if i.get('risk_keywords')]+items:
-        if item not in selected:selected.append(item)
-        if len(selected)>=3:break
+    selected=select_stock_documents(items)
     results=[]
     for item in selected:
         entry=dict(item)
@@ -148,7 +161,7 @@ def announcement_texts(code,market):
         results.append(entry)
     if results and not any(i['status']=='available' for i in results):raise ValueError('选取公告正文均不可用')
     return dict(source='东方财富公告正文提取',url=f'https://data.eastmoney.com/notices/stock/{code}.html',
-        items=results,selection='最新一条优先，其余优先风险关键词，最多3条；不是所有公告。',
+        items=results,selection='兼顾最新事件、定期报告、经营审计说明和风险公告，最多5条；仅覆盖当前索引内选取资料。',
         notes='保存供应商返回文本片段，受分页和长度上限限制；未执行PDF全文核验，禁止把未取得部分推断为不存在。')
 
 def valuation_history(code,market):
@@ -238,7 +251,6 @@ def benchmark(code,market):
                 adjustment='价格指数（非全收益）',**summarize(rows))
 
 def fund_profile(code,market):
-    url=f'https://fundf10.eastmoney.com/jbgk_{code}.html'
     text,page_meta=fund_page(f'jbgk_{code}.html')
     fields={}
     wanted={'基金全称','基金简称','基金代码','基金类型','基金管理人','基金托管人','基金经理人','净资产规模','管理费率','托管费率','销售服务费率','最高申购费率','最高赎回费率','业绩比较基准','跟踪标的'}

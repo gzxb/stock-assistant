@@ -1,4 +1,3 @@
-import json
 import sqlite3
 import tempfile
 import unittest
@@ -84,10 +83,8 @@ class TradeChangeTests(unittest.TestCase):
         self.assertEqual(self.client.get('/api/funds-estimate').json()['amount'],'500')
         self.assertEqual(self.post('transactions/delete-preview',dict(record_id='missing')).status_code,400)
 
-    def test_legacy_opening_recovery_and_delete_last_trade(self):
+    def test_delete_last_trade_and_replace_opening(self):
         buy=self.add()
-        with sqlite3.connect(Path(self.temp.name)/'app.db') as c:
-            c.execute("DELETE FROM settings WHERE id='ledger_opening'")
         p=self.post('transactions/delete-preview',dict(record_id=buy['record_id'])).json()
         self.confirm('transactions',p)
         self.assertEqual(self.snapshot()['positions'],[])

@@ -10,7 +10,7 @@ def instruction(asset):
     fund=asset.get('kind') in ('fund','etf')
     choices='pending/defensive/broad_market/overseas/sector' if fund else 'pending/long_term/short_term/swing/exit'
     return ('请仅输出一个JSON对象，不用代码块。字段：strategy（'+choices+'之一），'
-        'adjustment（'+('maintain/observe/redeem/none' if fund else 'none/break_even')+'之一），'
+        'adjustment（'+('maintain/observe/redeem/none' if fund else 'none/break_even/swing_recovery')+'之一），'
         'reason（核心理由字符串），support（支持证据字符串数组），risks（反对证据字符串数组），'
         'watch（观察条件字符串数组），invalidations（失效条件字符串数组），missing（缺项字符串数组），'
         'report（简体中文完整分析字符串，含证据日期与链接，最多1200字）。'
@@ -26,7 +26,7 @@ def parse(text,asset):
     fund=asset.get('kind') in ('fund','etf')
     allowed={'pending','defensive','broad_market','overseas','sector'} if fund else {'pending','long_term','short_term','swing','exit'}
     if not isinstance(data,dict) or data.get('strategy') not in allowed:raise ValueError('策略字段无效')
-    if data.get('adjustment') not in ({'maintain','observe','redeem','none'} if fund else {'none','break_even'}):raise ValueError('调整字段无效')
+    if data.get('adjustment') not in ({'maintain','observe','redeem','none'} if fund else {'none','break_even','swing_recovery'}):raise ValueError('调整字段无效')
     for key in ('reason','report'):
         if not isinstance(data.get(key),str) or not data[key].strip() or len(data[key])>12000:raise ValueError('评估正文无效')
     for key in ('support','risks','watch','invalidations','missing'):

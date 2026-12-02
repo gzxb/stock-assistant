@@ -121,3 +121,4 @@ def install(app,db,assets,read_model):
         b=await request.json()
         with db() as c:c.execute("DELETE FROM settings WHERE id=? AND id LIKE 'profile:%'",(b.get('id'),))
         return profiles()
+    return dict(assessments=recent)

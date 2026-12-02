@@ -1,5 +1,16 @@
 ﻿param([string]$ApiBase='http://127.0.0.1:8765',[string]$StatePath=(Join-Path $PSScriptRoot 'runtime\desktop-state.json'),[switch]$SelfTest)
 $ErrorActionPreference='Stop'
+$script:fixedApiBase=$PSBoundParameters.ContainsKey('ApiBase') -and $ApiBase
+function Update-LocalApiBase {
+    if ($script:fixedApiBase) { return }
+    $port=8765
+    try {
+        $savedPort=(Get-Content -LiteralPath (Join-Path $PSScriptRoot 'runtime/server.json') -Raw | ConvertFrom-Json).port
+        if (($savedPort -is [int] -or $savedPort -is [long]) -and $savedPort -ge 1024 -and $savedPort -le 65535) { $port=$savedPort }
+    } catch {}
+    $script:ApiBase='http://127.0.0.1:'+$port
+}
+Update-LocalApiBase
 [System.Net.WebRequest]::DefaultWebProxy = New-Object System.Net.WebProxy
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
@@ -29,6 +40,7 @@ $timer=New-Object System.Windows.Forms.Timer
 $timer.Interval=15000
 $tick={
     try{
+        Update-LocalApiBase
         $health=Invoke-RestMethod ($ApiBase+'/api/health') -TimeoutSec 2
         if($health.application -ne 'stock-assistant'){throw 'Unexpected service'}
         Invoke-RestMethod ($ApiBase+'/api/desktop/heartbeat') -Method Post -Headers @{'X-Stock-Client'='local-ui'} -TimeoutSec 2 | Out-Null

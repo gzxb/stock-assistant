@@ -150,14 +150,10 @@ class AnalysisTests(unittest.IsolatedAsyncioTestCase):
         fund['strategy']='long_term'
         response=await self.client.post('/api/holding-strategies',json={'plans':plans},headers=self.headers)
         self.assertEqual(response.status_code,400)
-        import sqlite3
-        with sqlite3.connect(Path(self.temp.name)/'app.db') as c:
-            c.execute("UPDATE holding_strategies SET strategy='swing',exit_plan='break_even' WHERE kind='fund'")
-        migrated=next(p for p in (await self.client.get('/api/holding-strategies')).json() if p['kind']=='fund')
-        self.assertEqual(migrated['strategy'],'pending')
-        self.assertEqual(migrated['exit_plan'],'none')
-        self.assertEqual(migrated['note'],'补充配置')
-        self.assertTrue(migrated['needs_review'])
+        saved=next(p for p in (await self.client.get('/api/holding-strategies')).json() if p['kind']=='fund')
+        self.assertEqual(saved['strategy'],'overseas')
+        self.assertEqual(saved['exit_plan'],'observe')
+        self.assertEqual(saved['note'],'补充配置')
 
     async def test_history_failure_does_not_discard_valid_quote(self):
         async def model(config,messages):return '模拟分析','mock'

@@ -134,6 +134,7 @@ def fees(amount, side, settings, parts=None):
 
 
 def proposal_instruction():
+    from capital_flows import INSTRUCTION as flow_instruction
     from investment_reasoning import holding_instruction
     from swing_recovery import instruction as recovery_instruction
     return ('仅输出JSON对象 {"summary":字符串,"suggestions":[{'
@@ -153,6 +154,7 @@ def proposal_instruction():
         '优先按已确认策略研究，待评估时参考有效AI建议；均缺失时先结合资料评估适合的策略，在理由中说明，证据不足则observe。'
         '若AI建议与已确认策略不同，在理由中说明分歧；若建议改变策略须说明当前证据和原因，不能默默覆盖已确认策略。'
         '长期重点看基本面、估值和逻辑失效，短期看催化和时效，波段看趋势及进出条件；不得给全部持仓套同一标准。'
+        + flow_instruction +
         '长期持有也可因超配减仓，策略与本次买卖动作分开；基金和ETF按配置用途评估，不套股票长短期策略。'
         '基金只给hold/reduce/exit/observe定性配置建议；'
         '回本是用户可比较的退出偏好，不能作为唯一持有依据，也不能因反对成本锚定就机械清仓。不把历史基金披露当当前敞口。买卖须有目标范围、合理价格区间和至少一项可用事实证据。'
@@ -220,6 +222,9 @@ def parse_proposals(text, assets, evidence_ids, fund_recurring=False):
             raise ValueError('持仓方向与执行动作矛盾')
         if direction!=action and not any(i!=item['key']+':quote' for i in ids):
             raise ValueError('调整持仓方向缺少非报价证据')
+        if a['kind']=='stock' and direction in ('buy','add','reduce','exit'):
+            if ids and all(i.rsplit(':',1)[-1] in ('quote','capital_flow','industry_capital_flow') for i in ids):
+                raise ValueError('资金流向不能单独支持买卖，请结合量价、经营或其他研究事实')
         p['direction']=direction
         if fund_recurring and a['kind']=='fund':
             p['fund_weight']=str(dec(item.get('fund_weight',0),Decimal(0),Decimal(100)))
@@ -308,7 +313,7 @@ def size_plan(assets, proposals, settings, cash, selected=None, caps=None, batch
         base=(qty/batches/rule['step']).to_integral_value(rounding=ROUND_DOWN)*rule['step']
         return [base]*(batches-1)+[qty-base*(batches-1)]
     rows = {key(a): copy.deepcopy(a) for a in assets}
-    complete = all(a.get('market_value') is not None for a in assets)
+    complete = all(a.get('market_value') is not None and a.get('quote_usable') is not False for a in assets)
     total = sum((dec(a['market_value'], Decimal(0)) for a in assets if a.get('market_value') is not None), Decimal(0)) + cash
     values = {k: dec(a['market_value']) if a.get('market_value') is not None else Decimal(0) for k, a in rows.items()}
     stock_value = sum((values[k] for k, a in rows.items() if a['kind'] == 'stock'), Decimal(0))

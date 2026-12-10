@@ -9,7 +9,8 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from fastapi import Request
-from investment import DEFAULTS, RULE_VERSION, RULE_SOURCES, SIZING_VERSION, EvidenceReferenceError, dec, digest, key, money, preferences, rules, parse_proposals, proposal_instruction, size_plan, sizing_details, cash_confirmation
+from business_state import cash_state, quote_valid as shared_quote_valid, current_calculation, calculation_time
+from investment import DEFAULTS, RULE_VERSION, RULE_SOURCES, SIZING_VERSION, EvidenceReferenceError, dec, digest, key, money, preferences, rules, parse_proposals, proposal_instruction, size_plan, sizing_details
 from research_sources import model_evidence
 from screening import fetch_universe, filter_universe, verify_candidate, TEMPLATES
 from analysis_pipeline import stable
@@ -20,13 +21,13 @@ from decision_framework import VERSION as FRAMEWORK_VERSION, build as decision_f
 from execution_review import VERSION as EXECUTION_VERSION, fund_execution, price_changes, portfolio_crossings, guarded, stock_preparation, previous_context, weekly_changes
 from model_errors import AnalysisRequestError
 from portfolio_decisions import instruction as portfolio_instruction, fund_instruction as portfolio_fund_instruction, parse as parse_portfolio, PortfolioDecisionError
-from fund_execution import summary as execution_summary, normalize as normalize_execution, week_of, cash_guard
+from fund_execution import summary as execution_summary, normalize as normalize_execution, week_of
 from plan_review import review as review_plan, presentation as plan_presentation
 from execution_prices import checked as checked_prices
 from exit_decisions import VERSION as EXIT_DECISION_VERSION, ExitDecisionError, recovery_context
 from investment_reasoning import quality_issues
 
-EVIDENCE_POLICY_VERSION='2026-12-02-per-security-evidence-path'
+EVIDENCE_POLICY_VERSION='2026-12-02-capital-flow-context'
 logger=logging.getLogger(__name__)
 
 
@@ -79,11 +80,7 @@ def install(app, db, assets, quote, clock, calendar, read_model, request_model, 
             strategies=digest(strategy_contexts()), strategy_policy=POLICY_VERSION, exit_decision=EXIT_DECISION_VERSION,
             fund_recurring=digest(recurring()), fund_execution=digest(fund_executed()), evidence_policy=EVIDENCE_POLICY_VERSION, framework=FRAMEWORK_VERSION,execution=EXECUTION_VERSION)
     def cash_status():
-        with db() as c:
-            c.execute('BEGIN')
-            row=c.execute("SELECT body FROM settings WHERE id='funds_estimate'").fetchone()
-            transaction_version=digest(c.execute('SELECT id,body FROM transactions ORDER BY id').fetchall())
-        return cash_guard(cash_confirmation(json.loads(row[0]) if row else dict(amount=None,updated_at=None),transaction_version),read('fund-execution-change',{}))
+        return cash_state(db)
     def transactions():
         with db() as c: rows=c.execute('SELECT id,body FROM transactions ORDER BY rowid').fetchall()
         return [{**json.loads(body), 'record_id':identity} for identity,body in rows]
@@ -100,25 +97,7 @@ def install(app, db, assets, quote, clock, calendar, read_model, request_model, 
         bought = sum((dec(t['quantity']) for t in transactions() if key(t)==key(a) and t['date']==today and t['action']=='buy'), Decimal(0))
         return str(max(Decimal(0), current-bought))
     def quote_valid(a, q):
-        now = clock(); day = now.date(); source = q.get('source_time')
-        if a['kind']=='fund':
-            nav = q.get('nav_date')
-            if not nav or nav > day.isoformat() or (day-datetime.fromisoformat(nav).date()).days > 10:
-                return False, '基金净值日期缺失、异常或超过10天，需核对', True
-            return True, None, True
-        if not source:
-            return False, '报价缺少来源时间', not calendar.market_open(now)
-        stamp = datetime.fromisoformat(source)
-        if stamp.tzinfo is None or (now-stamp).total_seconds() < -30:
-            return False, '报价时间无效', True
-        if calendar.market_open(now):
-            return (now-stamp).total_seconds() <= 180, '盘中报价超过3分钟' if (now-stamp).total_seconds()>180 else None, False
-        if calendar.is_trading_day(day) is True and (11,30)<=(now.hour,now.minute)<(13,0):
-            valid=stamp.date()==day and (stamp.hour,stamp.minute)>=(11,30)
-            return valid,None if valid else '午休未取得上午收盘报价',True
-        expected = day.isoformat() if calendar.is_trading_day(day) is True and (now.hour,now.minute)>=(15,0) else calendar.previous(day)
-        valid = stamp.date().isoformat()==expected and (stamp.hour,stamp.minute)>=(15,0)
-        return valid, None if valid else '未取得最近有效交易日收盘报价', True
+        return shared_quote_valid(a,q,clock(),calendar)
     async def snapshot(extra=None,refresh_stocks=False):
         before = versions(); state, current = assets(); current=copy.deepcopy(current)
         state_by={key(a):a for a in (state or {}).get('positions', [])}
@@ -332,11 +311,13 @@ def install(app, db, assets, quote, clock, calendar, read_model, request_model, 
             pdfs=research.get('announcement_pdfs') or {}
             if pdfs.get('selection_version')!=2:names.append('announcement_pdfs')
             if (research.get('industry_history') or {}).get('status')!='available':names.append('industry_history')
+            # Refresh flow independently of reusable daily research; keep failures visible.
+            names.extend(('capital_flow','industry_capital_flow'))
             for name in names:
                 async with semaphore:
                     try:source=await asyncio.to_thread(research_loader,name,asset['code'],asset['market'])
-                    except Exception:continue
-                    if source.get('status')=='available':research[name]=source
+                    except Exception:source=dict(status='unavailable',reason='补充资料暂不可用')
+                    if name in ('capital_flow','industry_capital_flow') or source.get('status')=='available':research[name]=source
         await asyncio.gather(*(one(a) for a in evidence.get('assets',[])))
     async def refresh_fund_rules(snap,weekly):
         planned={r['key'] for r in (weekly or {}).get('items',[]) if dec(r['amount'])>0}
@@ -373,7 +354,7 @@ def install(app, db, assets, quote, clock, calendar, read_model, request_model, 
             caps={r['key']:r['quantity'] for r in p['calculation']['items']})
         execution_details(calc,snap,original,weekly)
         calc.update(research_review_required=eligibility['requires_research'],research_review_note=eligibility['note'])
-        p.update(execution_snapshot=snap,execution_calculation=calc,execution_check=secrets.token_hex(12))
+        p.update(execution_snapshot=snap,execution_calculation=calc,execution_calculated_at=snap['captured_at'],execution_check=secrets.token_hex(12))
         write('action-plan:'+p['id'],p)
         return snap,proposals
     def current_evidence(snap):
@@ -396,6 +377,7 @@ def install(app, db, assets, quote, clock, calendar, read_model, request_model, 
         config=read_model() or {}
         for body,model,url in rows:
             e=json.loads(body or '{}')
+            if e.get('account_changed'):continue
             if model!=config.get('model') or url!=config.get('base_url'): continue
             if not e.get('captured_at') or (clock()-datetime.fromisoformat(e['captured_at'])).total_seconds()>7200: continue
             if e['captured_at'][:10]!=clock().date().isoformat():continue
@@ -700,7 +682,7 @@ def install(app, db, assets, quote, clock, calendar, read_model, request_model, 
         body=await request.json();funds=execution_funds()
         items=normalize_execution(body,funds,clock().date());identity='fund-execution:'+week_of(clock().date())
         with db() as c:
-            c.execute('BEGIN IMMEDIATE')
+            if not c.in_transaction:c.execute('BEGIN IMMEDIATE')
             row=c.execute('SELECT body FROM settings WHERE id=?',(identity,)).fetchone()
             old=json.loads(row[0]) if row else {}
             if old.get('revision',0)!=body['expected_revision']:raise ValueError('本周执行金额已在别处修改，请刷新后核对')
@@ -989,9 +971,17 @@ def install(app, db, assets, quote, clock, calendar, read_model, request_model, 
         now=clock()
         return now.date().isoformat() if calendar.is_trading_day(now.date()) is True and now.hour>=16 else calendar.previous(now.date())
     def reserve_candidate_budget(extra):
-        day=clock().date().isoformat();used=read('candidate-budget:'+day,dict(attempts=0))
-        if used['attempts']+len(extra)>prefs()['daily_candidates']:raise ValueError('已达到今日候选深研次数上限')
-        used['attempts']+=len(extra);write('candidate-budget:'+day,used)
+        day=clock().date().isoformat();identity='candidate-budget:'+day;limit=prefs()['daily_candidates']
+        with db() as c:
+            c.execute('BEGIN IMMEDIATE')
+            row=c.execute('SELECT body FROM settings WHERE id=?',(identity,)).fetchone()
+            used=json.loads(row[0]) if row else dict(attempts=0)
+            if used['attempts']+len(extra)>limit:raise ValueError('已达到今日候选深研次数上限')
+            used['attempts']+=len(extra)
+            c.execute('INSERT OR REPLACE INTO settings VALUES (?,?)',(identity,json.dumps(used)))
+    def candidate_assets():
+        screen=read('screen-result',{})
+        return [a for a in screen.get('candidates',[]) if a.get('screen_eligible')] if screen.get('date')==expected_screen_day() else []
     async def run_screen(template):
         try:
             write('screen-status',dict(status='collecting',started_at=clock().isoformat()))
@@ -1089,10 +1079,11 @@ def install(app, db, assets, quote, clock, calendar, read_model, request_model, 
         if selected:selected={k:v for k,v in selected.items() if k!='snapshot'}
         recent=records('action-plan:',3)
         return dict(fund_recurring=recurring_context(recurring(),clock().date(),fund_executed()),selected=selected, recent=[dict(id=p['id'],created_at=p['created_at'],summary=p.get('summary'),
-            calculation={k:v for k,v in p.get('calculation',{}).items() if k!='decision_framework'},feedback=read('action-feedback:'+p['id'],{}),validity=validity(p)[0]) for p in recent if p['status']=='completed'],
+            calculation={k:v for k,v in current_calculation(p).items() if k!='decision_framework'},calculated_at=calculation_time(p),feedback=read('action-feedback:'+p['id'],{}),validity=validity(p)[0]) for p in recent if p['status']=='completed'],
             note='建议、选定和实际成交分别核对；未执行不计为实际收益。')
     def research_framework(evidence):
         current=copy.deepcopy(evidence.get('assets',[]));contexts=strategy_contexts(current)
         for a in current:a['strategy_basis']=contexts[key(a)]
-        return decision_framework(current,evidence,(evidence.get('available_funds') or {}).get('amount'),prefs(),evidence['captured_at'])
-    return dict(context=context,framework=research_framework,alert_valid=alert_valid,alert_assets=alert_assets,alert_quote_valid=alert_quote_valid)
+        return decision_framework(current,evidence,(evidence.get('available_funds') or {}).get('amount') if (evidence.get('available_funds') or {}).get('confirmed') is True else None,prefs(),evidence['captured_at'])
+    return dict(context=context,framework=research_framework,alert_valid=alert_valid,alert_assets=alert_assets,alert_quote_valid=alert_quote_valid,
+                candidate_assets=candidate_assets,reserve_candidate_budget=reserve_candidate_budget)

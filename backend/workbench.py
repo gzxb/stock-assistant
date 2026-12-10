@@ -5,6 +5,7 @@ from datetime import datetime,timedelta
 from fastapi import Request
 from research_sources import now
 from assessments import parse
+from business_state import result_status
 
 def install(app,db,assets,read_model):
     heartbeat={'at':None}
@@ -27,13 +28,14 @@ def install(app,db,assets,read_model):
     @app.get('/api/desktop/recaps')
     def desktop_recaps():
         cutoff=(datetime.fromisoformat(now())-timedelta(days=1)).isoformat()
-        with db() as c:rows=c.execute("SELECT id,status,finished_at FROM analyses WHERE purpose='recap' AND status IN ('completed','failed','interrupted') AND finished_at>=? ORDER BY requested_at DESC LIMIT 10",(cutoff,)).fetchall()
-        return [dict(id=r[0],status=r[1],finished_at=r[2]) for r in rows]
+        with db() as c:rows=c.execute("SELECT id,status,finished_at,input_json FROM analyses WHERE purpose='recap' AND status IN ('completed','failed','interrupted') AND finished_at>=? ORDER BY requested_at DESC LIMIT 10",(cutoff,)).fetchall()
+        return [dict(id=r[0],status=r[1],finished_at=r[2],result_status=result_status(json.loads(r[3] or '{}')) if r[1]=='completed' else r[1]) for r in rows]
     def recent():
         with db() as c:rows=c.execute('SELECT id,input_json FROM analyses WHERE input_json IS NOT NULL ORDER BY requested_at DESC LIMIT 50').fetchall()
         found={}
         for record_id,body in rows:
             data=json.loads(body)
+            if data.get('account_changed'):continue
             for stage in data.get('analysis_pipeline',{}).get('stages',[]):
                 asset=stage.get('asset');a=stage.get('assessment')
                 if not asset or not a or stage.get('research_reused'):continue
@@ -98,7 +100,8 @@ def install(app,db,assets,read_model):
     @app.get('/api/model-profiles')
     def profiles():
         with db() as c:rows=c.execute("SELECT id,body FROM settings WHERE id LIKE 'profile:%'").fetchall()
-        return [dict(id=i,label=(d:=json.loads(b))['label'],base_url=d['base_url'],model=d['model'],has_key=bool(d.get('secret'))) for i,b in rows]
+        from chat_protocol import settings as protocol_settings
+        return [dict(id=i,label=(d:=json.loads(b))['label'],base_url=d['base_url'],model=d['model'],has_key=bool(d.get('secret')),**protocol_settings(d)) for i,b in rows]
     @app.post('/api/model-profiles/save')
     async def save_profile(request:Request):
         b=await request.json();label=b.get('label');m=read_model()

@@ -58,7 +58,7 @@ $tick={
         foreach($recap in $recaps){
             $key='recap:'+ $recap.id
             if(-not $script:seen.ContainsKey($key)){
-                $label=if($recap.status -eq 'completed'){'每日复盘已生成'}else{'每日复盘未完成'}
+                $label=if($recap.result_status -eq 'partial'){'每日复盘部分完成'}elseif($recap.result_status -eq 'stale'){'每日复盘需按新账户复核'}elseif($recap.status -eq 'completed'){'每日复盘已生成'}else{'每日复盘未完成'}
             if($script:notificationsEnabled){$icon.ShowBalloonTip(8000,'持序 · '+$label,'请打开每日复盘查看结果或失败原因。',[System.Windows.Forms.ToolTipIcon]::Info)}
                 $script:seen[$key]=$true
             }

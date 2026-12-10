@@ -6,7 +6,7 @@ from app import create_app, protect
 
 class AppTests(unittest.TestCase):
     def setUp(self):
-        self.temp=tempfile.TemporaryDirectory(dir=Path(__file__).parent.parent)
+        self.temp=tempfile.TemporaryDirectory()
         self.client=TestClient(create_app(self.temp.name))
         self.headers={'X-Stock-Client':'local-ui'}
         self.body={'date':'2026-10-30','cash':'10000.50','positions':[dict(market='SZ',kind='stock',code='000001',name='样例',quantity='100',unit_cost='10.20')]}

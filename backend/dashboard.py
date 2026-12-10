@@ -1,5 +1,6 @@
 """Read-only dashboard valuation; daily trading cash flows are not investment gains."""
 import asyncio,json
+from business_state import cash_state, quote_valid, result_status
 from decimal import Decimal,ROUND_HALF_UP
 
 def quote_period(now,kind,calendar):
@@ -40,8 +41,7 @@ def install(app,db,assets,stock_quote,fund_quote,clock,calendar):
   state,current=assets();day=clock().date().isoformat()
   with db() as c:
    trades=[json.loads(r[0]) for r in c.execute('SELECT body FROM transactions') if json.loads(r[0]).get('date')==day]
-   cash=c.execute("SELECT body FROM settings WHERE id='funds_estimate'").fetchone()
-   latest=[dict(id=r[0],purpose=r[1],status=r[2],time=r[3]) for r in c.execute('SELECT id,purpose,status,requested_at FROM analyses ORDER BY requested_at DESC LIMIT 3')]
+   latest=[dict(id=r[0],purpose=r[1],status=r[2],time=r[3],result_status=result_status(json.loads(r[4] or '{}')) if r[2]=='completed' else r[2]) for r in c.execute('SELECT id,purpose,status,requested_at,input_json FROM analyses ORDER BY requested_at DESC LIMIT 3')]
   def key(a):return (a['market'],a['kind'],a['code'])
   positions={key(a):dict(a) for a in current}
   for a in (state or {}).get('positions',[]):
@@ -50,16 +50,19 @@ def install(app,db,assets,stock_quote,fund_quote,clock,calendar):
    if t.get('kind') in ('stock','etf') and key(t) not in positions:positions[key(t)]={**t,'quantity':'0','total_cost':'0'}
   sem=asyncio.Semaphore(4)
   async def one(a):
-   row={**a,'market_value':None,'pnl':None,'day_pnl':None,'reason':None}
+   row={**a,'quote_usable':False,'market_value':None,'pnl':None,'day_pnl':None,'reason':None}
    async with sem:
     try:
      q=await quote(a,force)
      if q.get('code')!=a['code']:raise ValueError('代码不匹配')
      price=Decimal(str(q.get('unit_nav') if a['kind']=='fund' else q['price']));qty=Decimal(a['quantity'])
      if not price.is_finite() or price<=0:raise ValueError('价格无效')
+     usable,issue,_=quote_valid(a,q,clock(),calendar)
+     row.update(quote_usable=usable,quote_issue=issue)
      value=price*qty;row.update(name=q.get('name') or a['name'],quote=q,market_value=money(value))
      if a.get('total_cost') is not None:row['pnl']=money(value-Decimal(a['total_cost']))
-     if a['kind']=='fund':
+     if not usable:row['reason']=issue
+     elif a['kind']=='fund':
       if q.get('previous_nav') and not q.get('nav_event'):row['nav_change_value']=money(qty*(price-Decimal(q['previous_nav'])))
       else:row['nav_change_value']=None
      elif calendar.is_trading_day(clock().date()) is not True:row['reason']='非交易日，不计算今日盈亏'
@@ -72,5 +75,5 @@ def install(app,db,assets,stock_quote,fund_quote,clock,calendar):
   rows=await asyncio.gather(*(one(a) for a in positions.values()))
   stocks=[r for r in rows if r['kind']!='fund'];held=[r for r in rows if Decimal(r['quantity'])>0]
   def total(items,field):return money(sum((Decimal(r[field]) for r in items),Decimal(0))) if items and all(r.get(field) is not None for r in items) else None
-  return dict(at=clock().isoformat(),rows=rows,stock_day_pnl=total(stocks,'day_pnl'),market_value=total(held,'market_value'),holding_pnl=total(held,'pnl'),cash=json.loads(cash[0]) if cash else {},latest=latest,missing=sum(r.get('market_value') is None for r in held))
+  return dict(at=clock().isoformat(),rows=rows,stock_day_pnl=total(stocks,'day_pnl'),market_value=total(held,'market_value'),holding_pnl=total(held,'pnl'),cash=cash_state(db),valid_valuation=sum(r.get('quote_usable') is True for r in held),stale=sum(r.get('market_value') is not None and r.get('quote_usable') is not True for r in held),latest=latest,missing=sum(r.get('market_value') is None for r in held))
  return quote

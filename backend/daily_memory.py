@@ -8,7 +8,9 @@ from analysis_pipeline import stable
 
 class ResearchCache:
     def __init__(self,db,clock):
-        self.db=db;self.clock=clock;self.locks={};self.entries=None
+        self.db=db;self.clock=clock;self.locks={};self.entries=None;self.generation=0
+    def reset(self):
+        self.generation+=1;self.entries=None
     def flush(self):
         if self.entries is not None:
             with self.db() as c:c.executemany('INSERT OR REPLACE INTO settings VALUES (?,?)',[(key,json.dumps(value,ensure_ascii=False)) for key,value in self.entries.items()])
@@ -19,12 +21,14 @@ class ResearchCache:
             if self.entries is None:
                 with self.db() as c:self.entries={key:json.loads(body) for key,body in c.execute("SELECT id,body FROM settings WHERE id LIKE 'research-cache:%'")}
             # News and market changes are checked frequently; slow disclosures remain bounded.
-            ttl=120 if name in ('news','announcements','official_announcements','announcement_texts','announcement_pdfs','market_breadth','limit_up','limit_down','fund_rules') else 300 if name in ('valuation','benchmark','daily_history','industry_history') else 1800
+            ttl=120 if name in ('capital_flow','industry_capital_flow','news','announcements','official_announcements','announcement_texts','announcement_pdfs','market_breadth','limit_up','limit_down','fund_rules') else 300 if name in ('valuation','benchmark','daily_history','industry_history') else 1800
             if key in self.entries:
                 cached=self.entries[key];age=(now-datetime.fromisoformat(cached['at'])).total_seconds()
                 if 0<=age<(ttl if cached['data'].get('status')=='available' else 60):
                     return dict(copy.deepcopy(cached['data']),cache_hit=True)
+            generation=self.generation
             data=await loader()
+            if generation!=self.generation:raise ValueError('恢复期间研究缓存已失效，请重新获取资料')
             if name in ('fund_profile','fund_rules'):
                 good_key=key+':last-good'
                 if data.get('status')=='available' and not data.get('stale'):
@@ -54,12 +58,13 @@ def attach_memory(db,evidence,record_id,config,calendar=None):
         previous=[]
         for rid,raw,result,purpose,model,url in rows:
             data=json.loads(raw)
+            if data.get('account_changed'):continue
             previous.append((rid,data,result,purpose,model,url))
         key='daily-basis:'+today
         row=c.execute('SELECT body FROM settings WHERE id=?',(key,)).fetchone()
         basis=json.loads(row[0]) if row else None
         if basis is None or (boundary and basis.get('date')!=boundary):
-            recap=next((r for r in previous if r[3]=='recap' and boundary and r[1].get('captured_at','')[:10]==boundary),None)
+            recap=next((r for r in previous if r[3]=='recap' and r[1].get('analysis_pipeline',{}).get('status')!='partial' and boundary and r[1].get('captured_at','')[:10]==boundary),None)
             basis=dict(date=boundary,created_at=evidence['captured_at'],kind='previous_recap' if recap else 'historical_facts',
                 record_id=recap[0] if recap else None,report=recap[2][:10000] if recap else None,
                 note='历史结论仅供比较，以最新事实为准。' if recap else '缺少对应交易日复盘；仅建立历史日线基础，不含今日行情、当前持仓或事后披露资料，不伪造昨日建议。',

@@ -1,14 +1,14 @@
 """Current storage contract. Older databases must be converted before use."""
 import json
 
-VERSION = 1101
+VERSION = 1204
 TABLES = {'settings', 'snapshots', 'transactions', 'analyses', 'holding_strategies',
           'fund_positions', 'alert_rules', 'alert_events', 'recap_runs', 'previews',
           'trade_previews', 'transaction_changes'}
 
 
-def validate(connection):
-    if connection.execute('PRAGMA user_version').fetchone()[0] != VERSION:
+def validate(connection, *, expected_version=VERSION):
+    if connection.execute('PRAGMA user_version').fetchone()[0] != expected_version:
         raise ValueError('数据库格式不匹配，请使用已完成格式转换的新版数据库或备份；当前数据未更改。')
     tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     if not TABLES.issubset(tables):

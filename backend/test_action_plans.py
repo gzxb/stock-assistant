@@ -21,7 +21,7 @@ def model_result(payload, data):
 
 class ActionPlanTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        self.temp=tempfile.TemporaryDirectory(dir=Path(__file__).parent.parent)
+        self.temp=tempfile.TemporaryDirectory()
         self.now=datetime(2026,11,4,10,0,tzinfo=TZ)
         self.patches=[patch('app.shanghai_now',side_effect=lambda:self.now),
             patch('app.stock_quote',side_effect=lambda code,market:dict(code=code,name='测试股份',price='10',previous_close='9.9',source='模拟',source_time=self.now.isoformat(),retrieved_at=self.now.isoformat())),

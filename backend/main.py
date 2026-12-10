@@ -1,9 +1,20 @@
 """Application entry point."""
 import json
 import socket
+import os
+from urllib.request import build_opener, ProxyHandler
 from pathlib import Path
 import uvicorn
 from app import create_app
+from runtime_lock import runtime_lock
+from storage_migrations import upgrade_offline
+
+
+def existing_service(path):
+    try:
+        with build_opener(ProxyHandler({})).open('http://127.0.0.1:'+str(saved_port(path))+'/api/health',timeout=.5) as response:
+            return json.loads(response.read(8192)).get('application')=='stock-assistant'
+    except (OSError,ValueError):return False
 
 ADDRESS_FILE=Path(__file__).resolve().parent.parent/'runtime'/'server.json'
 
@@ -30,13 +41,28 @@ def bind_local(path=ADDRESS_FILE):
 
 
 def main():
-    port,listener=bind_local()
-    with listener:
-        ADDRESS_FILE.parent.mkdir(parents=True,exist_ok=True)
-        pending=ADDRESS_FILE.with_suffix('.tmp')
+    runtime=Path(os.environ.get('STOCK_RUNTIME',ADDRESS_FILE.parent))
+    address=runtime/'server.json'
+    if existing_service(address):raise RuntimeError('旧服务仍在运行，请先关闭旧服务再启动新版；数据库未升级。')
+    port,listener=bind_local(address)
+    with listener, runtime_lock(runtime):
+        runtime.mkdir(parents=True,exist_ok=True)
+        migration=upgrade_offline(runtime/'app.db')
+        try:
+            application=create_app(runtime)
+        except Exception:
+            if migration:
+                # No server/jobs have started. Restore the coherent 1101 backup
+                # by atomic replacement, retaining the original recovery backup.
+                import shutil
+                recovery=runtime/'upgrade-rollback.pending'
+                shutil.copyfile(migration['rollback'],recovery)
+                recovery.replace(runtime/'app.db')
+            raise
+        pending=address.with_suffix('.tmp')
         pending.write_text(json.dumps(dict(port=port)),encoding='utf-8')
-        pending.replace(ADDRESS_FILE)
-        uvicorn.Server(uvicorn.Config(create_app(),host='127.0.0.1',port=port)).run(sockets=[listener])
+        pending.replace(address)
+        uvicorn.Server(uvicorn.Config(application,host='127.0.0.1',port=port)).run(sockets=[listener])
 
 
 if __name__ == "__main__":

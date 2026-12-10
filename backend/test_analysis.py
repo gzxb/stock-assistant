@@ -17,7 +17,7 @@ class AnalysisTests(unittest.IsolatedAsyncioTestCase):
         research_patch=patch('app.collect_research',return_value={'status':'unavailable','reason':'模拟未连接'})
         research_patch.start()
         self.addCleanup(research_patch.stop)
-        self.temp = tempfile.TemporaryDirectory(dir=Path(__file__).parent.parent)
+        self.temp = tempfile.TemporaryDirectory()
         self.client = httpx.AsyncClient(
             transport=httpx.ASGITransport(app=create_app(self.temp.name)),
             base_url='http://testserver')

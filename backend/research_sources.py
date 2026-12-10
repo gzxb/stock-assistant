@@ -52,14 +52,16 @@ def _collect_once(name,code,market=''):
     if name not in LOADERS:
         from recommended_sources import LOADERS as extra_loaders
         LOADERS.update(extra_loaders)
+        from capital_flows import LOADERS as flow_loaders
+        LOADERS.update(flow_loaders)
     key=(name,code,market)
-    ttl=120 if name in ('market_breadth','limit_up','limit_down','fund_rules','news','announcements','official_announcements','announcement_texts','announcement_pdfs') else (300 if name in ('valuation','benchmark') else 1800)
+    ttl=120 if name in ('capital_flow','industry_capital_flow','market_breadth','limit_up','limit_down','fund_rules','news','announcements','official_announcements','announcement_texts','announcement_pdfs') else (300 if name in ('valuation','benchmark') else 1800)
     with _lock:
         cached=_cache.get(key)
         if cached and time.monotonic()-cached[0]<ttl:
             return dict(copy.deepcopy(cached[1]),cache_hit=True)
         failure=_failures.get(key)
-        if name in ('fund_profile','fund_rules') and failure and time.monotonic()-failure[0]<60:
+        if name in ('fund_profile','fund_rules','capital_flow','industry_capital_flow') and failure and time.monotonic()-failure[0]<60:
             return copy.deepcopy(failure[1])
     try:
         data=LOADERS[name](code,market)
@@ -75,8 +77,8 @@ def _collect_once(name,code,market=''):
         elif isinstance(exc,httpx.RequestError):reason='连接失败'
         else:reason='数据结构或字段校验失败'
         result=dict(status='unavailable',reason=reason,retrieved_at=now(),cache_hit=False)
-        if name in ('fund_profile','fund_rules'):
-            if cached and time.monotonic()-cached[0]<86400:
+        if name in ('fund_profile','fund_rules','capital_flow','industry_capital_flow'):
+            if name in ('fund_profile','fund_rules') and cached and time.monotonic()-cached[0]<86400:
                 result=dict(copy.deepcopy(cached[1]),cache_hit=True,stale=True,
                     refresh_error=reason,refresh_attempted_at=now(),requires_current_confirmation=True)
             with _lock:

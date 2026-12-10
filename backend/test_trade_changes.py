@@ -9,7 +9,7 @@ from app import create_app
 
 class TradeChangeTests(unittest.TestCase):
     def setUp(self):
-        self.temp=tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1])
+        self.temp=tempfile.TemporaryDirectory()
         self.client=TestClient(create_app(self.temp.name))
         self.opening=dict(date='2026-10-01',cash='0',positions=[])
         p=self.post('portfolio/preview',self.opening).json()

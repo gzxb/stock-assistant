@@ -23,3 +23,20 @@ tmp*/
 # 本机开发过程记录，含旧路径和真实使用上下文
 DEVELOPMENT_HISTORY.md
 DEVELOPMENT_PLAN.md
+
+# 本地开发规划、审查与实施过程，不随产品源码发布
+/docs/v1.2-v1.3规划审核.md
+/docs/v1.2-v1.3详细计划.md
+/docs/v1.2三批完成后复查.md
+/docs/v1.2优化实施记录.md
+/docs/v1.2基金判断职责修复.md
+/docs/v1.2复查与优化建议.md
+/docs/v1.2实施进度.md
+/docs/v1.2第一批实施记录.md
+/docs/v1.2第三批实施记录.md
+/docs/v1.2第二批实施记录.md
+/docs/全软件八项逻辑修复-20261210.md
+/docs/全软件逻辑审查-20261210.md
+/docs/八项修复后复查-20261210.md
+/docs/复查遗漏修复-20261210.md
+/docs/旧文件与代码清理-20261210.md

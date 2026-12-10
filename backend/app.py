@@ -8,6 +8,7 @@ import re
 import secrets
 import sqlite3
 import tempfile
+from contextvars import ContextVar
 from datetime import date, datetime, timezone, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
@@ -20,6 +21,7 @@ from starlette.background import BackgroundTask
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from transactions import replay
+from business_state import cash_state, account_version, quote_valid, quote_price, result_status
 from storage_schema import VERSION as STORAGE_VERSION, validate as validate_storage
 from research import daily_history
 from execution_prices import load as execution_prices
@@ -138,6 +140,8 @@ def extract_model_text(payload):
     if finish=='content_filter':
         raise AnalysisRequestError('模型服务未提供完整结果；请检查模型服务的响应限制')
     message=choices[0].get('message') or {}
+    if message.get('refusal'):
+        raise AnalysisRequestError('模型拒绝了本次请求，未提供可执行结果；请调整问题后手动重试',retryable=False)
     content=message.get('content')
     if isinstance(content,str) and content.strip():
         return content.strip()
@@ -149,6 +153,11 @@ def extract_model_text(payload):
 from model_errors import AnalysisRequestError
 
 async def request_analysis_model(config, messages):
+    from chat_protocol import contract, response_format, explicitly_unsupported, StructuredUnsupported
+    hint=contract.get()
+    body=dict(model=config['model'],messages=messages,max_tokens=4000)
+    wire_format=response_format(hint)
+    if wire_format:body['response_format']=wire_format
     headers={'Authorization':'Bearer '+protect(config['secret'],True)} if config.get('secret') else {}
     target=urlparse(config['base_url'])
     proxy=None
@@ -158,13 +167,18 @@ async def request_analysis_model(config, messages):
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(180,connect=15),follow_redirects=False,
                                      trust_env=False,proxy=proxy) as client:
-            response=await client.post(config['base_url']+'/chat/completions',headers=headers,json={
-                'model':config['model'],'messages':messages,'max_tokens':4000})
+            response=await client.post(config['base_url']+'/chat/completions',headers=headers,json=body)
         if response.status_code!=200:
+            if wire_format:
+                try:unsupported=explicitly_unsupported(response.status_code,response.json())
+                except (ValueError,TypeError):unsupported=False
+                if unsupported:raise StructuredUnsupported()
             hints={400:'请求格式不兼容',401:'密钥无效或鉴权失败',403:'模型服务拒绝访问',404:'接口地址或模型不存在',
                    429:'额度不足或请求限流',502:'模型服务上游异常',503:'模型服务暂不可用'}
             raise AnalysisRequestError('模型服务返回 HTTP '+str(response.status_code)+'：'+hints.get(response.status_code,'请求失败'),retryable=response.status_code in (429,500,502,503,504))
         payload=response.json()
+        from model_metrics import capture
+        capture(payload)
         return extract_model_text(payload),str(payload.get('model') or config['model'])
     except AnalysisRequestError:
         raise
@@ -267,7 +281,21 @@ def normalize_fund_positions(body):
 def create_app(data_dir=None):
     runtime=Path(data_dir or os.environ.get('STOCK_RUNTIME',ROOT/'runtime'))
     runtime.mkdir(parents=True,exist_ok=True)
-    def db(): return sqlite3.connect(runtime/'app.db',factory=ClosingConnection)
+    from chat_schema import SCHEMA as CHAT_SCHEMA, validate as validate_chat_storage
+    from storage_migrations import upgrade_offline
+    upgrade_offline(runtime/'app.db')
+    transaction_connection=ContextVar('chat_transaction',default=None)
+    frozen_model=ContextVar('chat_model',default=None)
+    class BorrowedConnection:
+        def __init__(self,connection):self.connection=connection
+        def __enter__(self):return self.connection
+        def __exit__(self,*args):return False
+    def db():
+        borrowed=transaction_connection.get()
+        if borrowed is not None:return BorrowedConnection(borrowed)
+        c=sqlite3.connect(runtime/'app.db',factory=ClosingConnection)
+        c.execute('PRAGMA foreign_keys=ON')
+        return c
     with db() as c:
         if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' LIMIT 1").fetchone():
             validate_storage(c)
@@ -300,6 +328,9 @@ def create_app(data_dir=None):
         c.execute("UPDATE analyses SET status='interrupted',finished_at=?,error='服务重启前分析未完成' WHERE status IN ('queued','collecting','analyzing')",
                   (shanghai_now().isoformat(),))
         c.execute('PRAGMA user_version='+str(STORAGE_VERSION))
+        if not c.execute("SELECT 1 FROM sqlite_master WHERE name='chat_sessions'").fetchone():
+            c.executescript(CHAT_SCHEMA)
+        validate_chat_storage(c)
     app=FastAPI(title='持序 · 本地股票助手')
     app.add_middleware(TrustedHostMiddleware,allowed_hosts=['127.0.0.1','localhost','testserver'])
     @app.middleware('http')
@@ -415,12 +446,12 @@ def create_app(data_dir=None):
         with db() as c: row=c.execute("SELECT body FROM settings WHERE id='recap_schedule'").fetchone()
         config=json.loads(row[0]) if row else {'enabled':False}
         with db() as c:
-            latest=c.execute('''SELECT r.run_date,a.id,a.status,a.requested_at,a.error
+            latest=c.execute('''SELECT r.run_date,a.id,a.status,a.requested_at,a.error,a.input_json
                                 FROM recap_runs r JOIN analyses a ON a.id=r.record_id
                                 ORDER BY r.run_date DESC LIMIT 1''').fetchone()
         return dict(enabled=bool(config.get('enabled',False)),time='16:10',weekdays_only=True,trading_days_only=True,calendar=calendar.status(shanghai_now()),
                     last_auto_run=None if latest is None else dict(date=latest[0],record_id=latest[1],
-                        status=latest[2],requested_at=latest[3],error=latest[4]),
+                        status=latest[2],result_status=result_status(json.loads(latest[5] or '{}')) if latest[2]=='completed' else latest[2],requested_at=latest[3],error=latest[4]),
                     monitor_running=recap_monitor['running'],last_check_at=recap_monitor['last_check_at'],
                     last_error=recap_monitor['last_error'])
 
@@ -443,7 +474,7 @@ def create_app(data_dir=None):
                         with db() as c:
                             c.execute('BEGIN IMMEDIATE')
                             existing=c.execute('SELECT 1 FROM recap_runs WHERE run_date=?',(now.date().isoformat(),)).fetchone()
-                            covered=c.execute("SELECT 1 FROM analyses WHERE purpose='recap' AND (status IN ('queued','collecting','analyzing') OR (status='completed' AND substr(requested_at,1,10)=?)) LIMIT 1",(now.date().isoformat(),)).fetchone()
+                            covered=c.execute("SELECT 1 FROM analyses WHERE purpose='recap' AND (status IN ('queued','collecting','analyzing') OR (status='completed' AND COALESCE(json_extract(input_json,'$.analysis_pipeline.status'),'completed')<>'partial' AND COALESCE(json_extract(input_json,'$.account_changed'),0)=0 AND substr(requested_at,1,10)=?)) LIMIT 1",(now.date().isoformat(),)).fetchone()
                             existing=existing or covered
                             if not existing:
                                 status='failed' if error else 'queued'
@@ -459,7 +490,7 @@ def create_app(data_dir=None):
                             else:
                                 should_start=False
                         if should_start:
-                            task=asyncio.create_task(run_analysis(record_id,'portfolio',None,state,assets,model_config,'recap'))
+                            task=asyncio.create_task(run_analysis(record_id,'portfolio',None,state,assets,model_config,'recap',expected_version=account_version(db)))
                             analysis_tasks[record_id]=task
                     recap_monitor['last_error']=None
                 except asyncio.CancelledError:
@@ -497,12 +528,14 @@ def create_app(data_dir=None):
                       (json.dumps({'enabled':enabled}),))
         return read_recap_schedule()
     def read_model():
+        if frozen_model.get() is not None:return frozen_model.get()
         with db() as c: row=c.execute("SELECT body FROM settings WHERE id='model'").fetchone()
         return json.loads(row[0]) if row else None
     @app.get('/api/model')
     def model():
         m=read_model()
-        return dict(base_url=m['base_url'],model=m['model'],has_key=bool(m['secret'])) if m else None
+        from chat_protocol import settings as protocol_settings
+        return dict(base_url=m['base_url'],model=m['model'],has_key=bool(m['secret']),**protocol_settings(m)) if m else None
     @app.post('/api/model')
     async def save_model(request:Request):
         b=await request.json(); url=str(b.get('base_url','')).strip().rstrip('/'); u=urlparse(url)
@@ -512,13 +545,20 @@ def create_app(data_dir=None):
         old=read_model(); key=b.get('api_key','')
         secret=protect(key) if key else (old['secret'] if old and old['base_url']==url else '')
         if b.get('clear_key'): secret=''
-        m=dict(base_url=url,model=str(b['model']).strip(),secret=secret)
+        from chat_protocol import settings as protocol_settings
+        same_model=old if old and old['base_url']==url and old['model']==str(b['model']).strip() else None
+        m=dict(base_url=url,model=str(b['model']).strip(),secret=secret,**protocol_settings(b,same_model))
         with db() as c: c.execute("INSERT OR REPLACE INTO settings VALUES ('model',?)",(json.dumps(m),))
         return model()
     @app.post('/api/model/test')
     async def test_model():
         m=read_model()
         if not m: raise ValueError('请先保存配置')
+        from chat_protocol import settings as protocol_settings, response_format, explicitly_unsupported
+        mode=protocol_settings(m)['chat_output_mode']
+        body=dict(model=m['model'],messages=[dict(role='user',content='Reply with JSON {"ok":true}.' if mode!='compatible' else 'Reply with OK.')],max_tokens=64 if mode!='compatible' else 8)
+        wire=response_format(dict(mode=mode,stage='connection_test',schema=dict(type='object',properties=dict(ok=dict(type='boolean')),required=['ok'],additionalProperties=False)))
+        if wire:body['response_format']=wire
         headers={'Authorization':'Bearer '+protect(m['secret'],True)} if m['secret'] else {}
         try:
             target=urlparse(m['base_url'])
@@ -527,12 +567,19 @@ def create_app(data_dir=None):
                 proxy=getproxies().get(target.scheme)
                 if proxy and '://' not in proxy: proxy='http://'+proxy
             async with httpx.AsyncClient(timeout=httpx.Timeout(90,connect=15),follow_redirects=False,trust_env=False,proxy=proxy) as client:
-                r=await client.post(m['base_url']+'/chat/completions',headers=headers,json={
-                    'model':m['model'],'messages':[{'role':'user','content':'Reply with OK.'}],'max_tokens':8})
+                r=await client.post(m['base_url']+'/chat/completions',headers=headers,json=body)
             if r.status_code!=200:
+                if wire:
+                    try:unsupported=explicitly_unsupported(r.status_code,r.json())
+                    except (ValueError,TypeError):unsupported=False
+                    if unsupported:return dict(ok=False,error_type='unsupported_format',message='服务明确不支持所选对话输出格式。请改用兼容方式；连接测试不会自动降级或追加请求。')
                 hints={400:'请求参数或协议不兼容',401:'密钥无效或鉴权方式不匹配',403:'服务商拒绝访问或模型无权限',404:'接口路径或模型不存在',429:'额度不足或请求限流',502:'服务商上游异常',503:'服务商暂不可用'}
                 return dict(ok=False,message='HTTP '+str(r.status_code)+'：'+hints.get(r.status_code,'服务商返回异常状态'),error_type='http_status')
             d=r.json()
+            if mode!='compatible':
+                text=extract_model_text(d)
+                value=json.loads(text)
+                if not isinstance(value,dict) or set(value)!={'ok'} or value['ok'] is not True:return dict(ok=False,error_type='response_format',message='服务未按所选格式返回测试对象，请检查结构化输出支持。')
             if not d.get('choices') or not d['choices'][0].get('message',{}).get('content'):
                 return dict(ok=False,message='响应格式不兼容')
             return dict(ok=True,message='连接成功',actual_model=d.get('model',m['model']))
@@ -559,19 +606,11 @@ def create_app(data_dir=None):
         return dict(revision=0,snapshot=None)
     @app.get('/api/funds-estimate')
     def funds_estimate():
-        from investment import cash_confirmation,digest
-        with db() as c:
-            c.execute('BEGIN')
-            row=c.execute("SELECT body FROM settings WHERE id='funds_estimate'").fetchone()
-            transaction_version=digest(c.execute('SELECT id,body FROM transactions ORDER BY id').fetchall())
-        from fund_execution import cash_guard
-        with db() as c:
-            changed=c.execute("SELECT body FROM settings WHERE id='fund-execution-change'").fetchone()
-        return cash_guard(cash_confirmation(json.loads(row[0]) if row else dict(amount=None,updated_at=None),transaction_version),json.loads(changed[0]) if changed else None)
+        return cash_state(db)
     @app.post('/api/funds-estimate')
     async def save_funds_estimate(request:Request):
         body=await request.json()
-        from investment import digest,cash_confirmation
+        from investment import digest
         amount=number(body.get('amount',''))
         with db() as c:
             c.execute('BEGIN IMMEDIATE')
@@ -738,7 +777,9 @@ def create_app(data_dir=None):
         record=dict(id=row[0],status=row[1],scope=row[2],security=json.loads(row[3]) if row[3] else None,
                     requested_at=row[4],started_at=row[5],finished_at=row[6],model=row[7],
                     result=row[9],error=row[10],actual_model=row[11],purpose=row[12])
-        if include_input: record['input']=json.loads(row[8]) if row[8] else None
+        evidence=json.loads(row[8]) if row[8] else {}
+        record['result_status']=result_status(evidence) if record['status']=='completed' else record['status']
+        if include_input: record['input']=evidence or None
         return record
 
     def update_analysis(record_id,**values):
@@ -751,6 +792,7 @@ def create_app(data_dir=None):
     from daily_memory import ResearchCache,attach_memory
     research_cache=ResearchCache(db,shanghai_now)
     async def collect_analysis_input(record_id,scope,security,portfolio_state,assets):
+        input_version=account_version(db)
         semaphore=asyncio.Semaphore(5)
         async def one(asset):
             async with semaphore:
@@ -765,7 +807,7 @@ def create_app(data_dir=None):
                     current_name=str(quote.get('name') or '').strip()
                     if current_name:
                         asset={**asset,'name':current_name}
-                    amount=quote.get('unit_nav') if asset['kind']=='fund' else quote.get('price')
+                    amount=quote_price(asset,quote)
                     market_value=None
                     unrealized=None
                     unrealized_pct=None
@@ -775,7 +817,8 @@ def create_app(data_dir=None):
                             cost=Decimal(str(asset['total_cost']))
                             unrealized=market_value-cost
                             if cost>0: unrealized_pct=(unrealized/cost*100).quantize(Decimal('0.01'),rounding=ROUND_HALF_UP)
-                    return dict(**asset,quote_status='available',quote=quote,
+                    usable,issue,_=quote_valid(asset,quote,shanghai_now(),calendar)
+                    return dict(**asset,quote_status='available',quote=quote,quote_usable=usable,quote_issue=issue,
                                 market_value=None if market_value is None else format(market_value.quantize(Decimal('0.01'),rounding=ROUND_HALF_UP),'f'),
                                 unrealized_pnl=None if unrealized is None else format(unrealized.quantize(Decimal('0.01'),rounding=ROUND_HALF_UP),'f'),
                                 unrealized_return_pct=None if unrealized_pct is None else format(unrealized_pct,'f'))
@@ -783,7 +826,7 @@ def create_app(data_dir=None):
                     raise
                 except Exception as exc:
                     return dict(**asset,quote_status='unavailable',quote=None,
-                                quote_error=str(exc) if isinstance(exc,QuoteUnavailable) else '当前无法获取行情或净值：'+quote_failure(exc),market_value=None,unrealized_pnl=None,
+                                quote_usable=False,quote_error=str(exc) if isinstance(exc,QuoteUnavailable) else '当前无法获取行情或净值：'+quote_failure(exc),market_value=None,unrealized_pnl=None,
                                 unrealized_return_pct=None)
         async def history(asset):
             if asset['kind'] not in ('stock','etf') or asset['market'] not in ('SH','SZ'):
@@ -796,7 +839,7 @@ def create_app(data_dir=None):
             async with semaphore:return await research_cache.get(name,code,market,lambda:asyncio.to_thread(collect_research,name,code,market))
         async def research_asset(asset):
             names=(('announcements','official_announcements','announcement_texts','announcement_pdfs','income','balance','cashflow','financial_trends',
-                    'valuation','valuation_history','industry_history','forecasts','earnings_express','unlocks','dividends',
+                    'valuation','valuation_history','industry_history','capital_flow','industry_capital_flow','forecasts','earnings_express','unlocks','dividends',
                     'holder_changes','meetings','news','research_reports','community') if asset['kind']=='stock'
                    else ('fund_profile','fund_rules','fund_holdings','fund_history','fund_allocation','linked_holdings','fof_holdings','fund_lookthrough'))
             values=await asyncio.gather(*(research_part(name,asset['code'],asset['market']) for name in names))
@@ -833,9 +876,8 @@ def create_app(data_dir=None):
                 asset['holding_strategy']=dict(strategy=plan.get('strategy','pending'),exit_plan=plan.get('exit_plan','none'),note=plan.get('note',''))
         priced=[Decimal(item['market_value']) for item in gathered if item.get('market_value') is not None]
         gains=[Decimal(item['unrealized_pnl']) for item in gathered if item.get('unrealized_pnl') is not None]
-        with db() as c:
-            row=c.execute("SELECT body FROM settings WHERE id='funds_estimate'").fetchone()
-        funds=json.loads(row[0]) if row else dict(amount=None,updated_at=None)
+        funds=funds_estimate()
+        if account_version(db)!=input_version:raise ValueError('采集期间账户输入发生变化，请按最新账户重新分析')
         summary=dict(asset_count=len(gathered),priced_count=sum(item['market_value'] is not None for item in gathered),
                      missing_price_count=sum(item['market_value'] is None for item in gathered),
                      known_market_value=format(sum(priced,Decimal(0)).quantize(Decimal('0.01'),rounding=ROUND_HALF_UP),'f'),
@@ -845,7 +887,7 @@ def create_app(data_dir=None):
         return dict(captured_at=shanghai_now().isoformat(),scope=scope,selection=security,
                     ledger_effective_date=(portfolio_state or {}).get('date'),
                     holdings_context='当前持仓取自本机已保存数据；账本日期为最近已记账交易日期或持仓起点日期，不是数据采集或持仓确认截止日期。股票按起点和交易重算，基金采用已录入的当前份额及成本。',
-                    available_funds=dict(amount=funds.get('amount'),updated_at=funds.get('updated_at'),
+                    account_version=input_version,available_funds=dict(**funds,
                                          source='用户手动填写',label='可用资金',automatically_updated_by_trades=False),
                     valuation_summary=summary,assets=gathered,
                     benchmark=index,benchmarks=benchmarks,market_context=market_context,fund_overlap=overlaps(gathered),
@@ -857,8 +899,10 @@ def create_app(data_dir=None):
                         not_connected=['公告扫描件OCR及图表语义核验','基金全量持仓与无限层级穿透','未披露的联接基金目标ETF实际占比','个人渠道费率与实际赎回到账规则']),
                     limitations=['缺失报价不会估算或补造','场外基金使用最新已公布单位净值，可能不是当日净值'])
 
-    async def run_analysis(record_id,scope,security,portfolio_state,assets,model_config,purpose='analysis',frozen=None):
+    async def run_analysis(record_id,scope,security,portfolio_state,assets,model_config,purpose='analysis',frozen=None,expected_version=None):
         try:
+            initial_version=expected_version or account_version(db)
+            if frozen is None and account_version(db)!=initial_version:raise ValueError('分析启动后账户输入发生变化，请重新分析')
             update_analysis(record_id,status='collecting',started_at=shanghai_now().isoformat())
             evidence=frozen if frozen is not None else await collect_analysis_input(record_id,scope,security,portfolio_state,assets)
             if frozen is None:
@@ -874,7 +918,7 @@ def create_app(data_dir=None):
                             for row in c.execute('SELECT id,triggered_at,name,code,price,threshold,direction,acknowledged_at '
                                                  'FROM alert_events WHERE date(triggered_at)=?',(day,))]
                     watch=[json.loads(r[0]) for r in c.execute("SELECT body FROM settings WHERE id LIKE 'watch:%'")]
-                    previous=c.execute("SELECT result,input_json,id FROM analyses WHERE purpose='recap' AND status='completed' AND substr(requested_at,1,10)=? ORDER BY requested_at DESC LIMIT 1",(calendar.previous(shanghai_now().date()),)).fetchone()
+                    previous=c.execute("SELECT result,input_json,id FROM analyses WHERE purpose='recap' AND status='completed' AND COALESCE(json_extract(input_json,'$.analysis_pipeline.status'),'completed')<>'partial' AND COALESCE(json_extract(input_json,'$.account_changed'),0)=0 AND substr(requested_at,1,10)=? ORDER BY requested_at DESC LIMIT 1",(calendar.previous(shanghai_now().date()),)).fetchone()
                 evidence['daily_recap']={'date':day,'trades':trades,'alert_events':events,'watch_items':watch,
                     'previous_recap_excerpt':previous[0][:8000] if previous else None,
                     'previous_record_id':previous[2] if previous else None,
@@ -884,6 +928,7 @@ def create_app(data_dir=None):
                     'previous_recap_scope':'上次模型判断仅供比较；观察事项须由当前证据核对，不推断条件已满足。'}
             evidence['operation_context']=action_features['context']()
             evidence['decision_framework']=action_features['framework'](evidence)
+            if frozen is None and account_version(db)!=initial_version:raise ValueError('采集期间账户输入发生变化，请按最新账户重新分析')
             update_analysis(record_id,status='analyzing',input_json=json.dumps(evidence,ensure_ascii=False),error=None)
             system=('你是个人投资研究助手。请基于用户提供的持仓和行情证据分析，区分已知事实、推断与未知信息；'
                     'daily_history 为前复权完整日线与程序计算指标，保留开始和结束日期；盘中不含当天未完成日线。'
@@ -935,7 +980,7 @@ def create_app(data_dir=None):
                     '只有实际缺失字段或明确矛盾才提示对应问题；不要把当前持仓浮盈亏称为包含全部历史现金流的累计投资收益，也不要假定未提供的历史现金流。'
                     'available_funds 是用户手动填写的可用资金，统一称为“可用资金”，不要称为“估计现金”或“账本现金”。'
                     '该金额不随交易自动变化，可注明填写时间；本软件不维护证券账户现金流水，不要求用户配置另一份现金，'
-                    '不得将缺少账本现金或入金出金记录列为数据缺失或风险。只有 available_funds.amount 为 null 时才说明尚未填写可用资金，不能当作零。'
+                    '不得将缺少账本现金或入金出金记录列为数据缺失或风险。available_funds.confirmed=false 表示资金未确认或已因交易变化失效，不得用于当前仓位或可投入判断；金额为 null 也不能当作零。'
                     '证券以市场和代码识别，名称优先采用行情源当前简称；历史交易简称可能不同，不应仅因简称变化报告持仓不一致。'
                     '当前简称中的 ST、*ST 风险标识必须保留，可以据此提示风险，但不能仅凭简称断言更名日期、原因或退市结论。'
                     '不得捏造数据、行情或公司事实。先概括组合/标的现状，再指出主要风险、需要持续观察的条件和可选的下一步核实事项。'
@@ -952,12 +997,15 @@ def create_app(data_dir=None):
                     (record_id,model_config['model'],model_config['base_url'],(shanghai_now()-timedelta(hours=6)).isoformat())).fetchall()
             for row in prior:reusable.extend(json.loads(row[0]).get('analysis_pipeline',{}).get('stages',[]))
             result,actual_model=await analyze(evidence,model_config,system,task,shared_model_request,persist_pipeline,reusable)
-            update_analysis(record_id,status='completed',finished_at=shanghai_now().isoformat(),result=result,
+            if account_version(db)!=(evidence.get('account_version') or initial_version):
+                evidence['account_changed']=True
+                result='账户输入已变化，以下为历史快照结果，请按最新账户重新核对。\n\n'+result
+            update_analysis(record_id,status='completed',input_json=json.dumps(evidence,ensure_ascii=False),finished_at=shanghai_now().isoformat(),result=result,
                             actual_model=actual_model,error=None)
         except asyncio.CancelledError:
             update_analysis(record_id,status='cancelled',finished_at=shanghai_now().isoformat(),error=None)
             raise
-        except AnalysisRequestError as exc:
+        except (AnalysisRequestError,ValueError) as exc:
             update_analysis(record_id,status='failed',finished_at=shanghai_now().isoformat(),error=str(exc))
         except Exception:
             update_analysis(record_id,status='failed',finished_at=shanghai_now().isoformat(),
@@ -995,6 +1043,7 @@ def create_app(data_dir=None):
     @app.post('/api/backup/restore')
     async def restore_backup(request:Request):
         if any(not task.done() for task in analysis_tasks.values()):raise ValueError('有正在运行的分析，请先完成或取消再恢复')
+        if hasattr(app.state,'chat') and app.state.chat['busy']():raise ValueError('有正在运行的对话，请先停止再恢复')
         payload=await request.body()
         if not payload or len(payload)>128*1024*1024:
             raise ValueError('备份文件为空或超过 128 MB')
@@ -1002,11 +1051,16 @@ def create_app(data_dir=None):
         os.close(fd)
         try:
             Path(path).write_bytes(payload)
+            upgrade_offline(Path(path))
             with sqlite3.connect(path,factory=ClosingConnection) as source:
                 check=source.execute('PRAGMA integrity_check').fetchone()
                 if not check or check[0]!='ok':
                     raise ValueError('备份文件无效或不属于本地股票助手')
-                validate_storage(source)
+                validate_chat_storage(source)
+                # Reading an upload yields to other requests; check again at
+                # the replacement boundary before any live database mutation.
+                if any(not task.done() for task in analysis_tasks.values()):raise ValueError('有正在运行的分析，请先完成或取消再恢复')
+                if app.state.chat['busy']():raise ValueError('有正在运行的对话，请先停止再恢复')
                 backup_dir=runtime/'backups'
                 backup_dir.mkdir(exist_ok=True)
                 fallback=backup_dir/('before-restore-'+shanghai_now().strftime('%Y%m%d-%H%M%S-%f')+'.db')
@@ -1014,6 +1068,17 @@ def create_app(data_dir=None):
                     current.backup(fallback_db)
                 with db() as current:
                     source.backup(current)
+                    current.execute("UPDATE analyses SET status='interrupted',finished_at=?,error='备份恢复后任务已中断，可手动重试' WHERE status IN ('queued','collecting','analyzing')",(shanghai_now().isoformat(),))
+                    current.execute("UPDATE chat_runs SET status='interrupted',finished_at=?,error='备份恢复后请求已中断' WHERE status IN ('queued','planning','executing','answering')",(shanghai_now().isoformat(),))
+                    current.execute("UPDATE chat_tool_calls SET status='interrupted',finished_at=? WHERE status IN ('queued','running')",(shanghai_now().isoformat(),))
+                    current.execute("UPDATE chat_confirmations SET status='invalidated',resolved_at=? WHERE status='pending'",(shanghai_now().isoformat(),))
+                    for identity,body in current.execute("SELECT id,body FROM settings WHERE id LIKE 'action-plan:%' OR id='screen-status'").fetchall():
+                        record=json.loads(body)
+                        if record.get('status') in ('queued','collecting','analyzing','verifying'):
+                            record.update(status='interrupted',error='备份恢复后任务已中断，请在原功能页手动重试')
+                            current.execute('UPDATE settings SET body=? WHERE id=?',(json.dumps(record,ensure_ascii=False),identity))
+            research_cache.reset()
+            await app.state.chat['reset_followups']()
             return dict(ok=True,message='恢复完成；恢复前数据已保存在 runtime/backups')
         except sqlite3.DatabaseError:
             raise ValueError('备份文件无法读取，当前数据未更改')
@@ -1073,7 +1138,7 @@ def create_app(data_dir=None):
                 saved_rows.append((rule['id'],rule['market'],rule['kind'],rule['code'],rule['name'],
                                    rule['direction'],rule['threshold'],int(rule['enabled']),
                                    int(bool(unchanged and previous[5]))))
-            c.execute('BEGIN IMMEDIATE')
+            if not c.in_transaction:c.execute('BEGIN IMMEDIATE')
             c.execute('DELETE FROM alert_rules')
             c.executemany('INSERT INTO alert_rules(id,market,kind,code,name,direction,threshold,enabled,triggered) '
                           'VALUES (?,?,?,?,?,?,?,?,?)',saved_rows)
@@ -1098,13 +1163,17 @@ def create_app(data_dir=None):
         model_config=read_model()
         if not model_config: raise ValueError('请先保存模型配置')
         state,assets=analysis_assets()
-        if not assets: raise ValueError('请先录入当前持仓或基金持仓')
+        if not assets and not (scope=='security' and body.get('candidate') is True): raise ValueError('请先录入当前持仓或基金持仓')
         security=body.get('security') if scope=='security' else None
         if scope=='security':
             if not isinstance(security,dict): raise ValueError('请选择一只持仓证券')
             selected=next((x for x in assets if (x['market'],x['kind'],x['code'])==
                            (security.get('market'),security.get('kind'),str(security.get('code','')))),None)
-            if not selected: raise ValueError('所选证券已不在当前持仓中，请刷新后重试')
+            if not selected and body.get('candidate') is True:
+                selected=next((x for x in action_features['candidate_assets']() if
+                    (x['market'],x['kind'],x['code'])==(security.get('market'),security.get('kind'),str(security.get('code','')))),None)
+                if selected:action_features['reserve_candidate_budget']([selected])
+            if not selected: raise ValueError('所选证券不在当前持仓或有效候选中，请刷新后重试')
             assets=[selected]
             security={k:selected[k] for k in ('market','kind','code','name')}
         requested_at=shanghai_now().isoformat()
@@ -1117,7 +1186,7 @@ def create_app(data_dir=None):
             c.execute('INSERT INTO analyses(id,status,scope,security,requested_at,model,base_url,purpose) VALUES (?,?,?,?,?,?,?,?)',
                       (record_id,'queued',scope,json.dumps(security,ensure_ascii=False) if security else None,
                        requested_at,model_config['model'],model_config['base_url'],purpose))
-        task=asyncio.create_task(run_analysis(record_id,scope,security,state,assets,model_config,purpose))
+        task=asyncio.create_task(run_analysis(record_id,scope,security,state,assets,model_config,purpose,expected_version=account_version(db)))
         analysis_tasks[record_id]=task
         return analysis_record(record_id)
 
@@ -1140,6 +1209,8 @@ def create_app(data_dir=None):
         original=analysis_record(record_id)
         if original['status'] in ('queued','collecting','analyzing'):raise ValueError('分析仍在运行')
         if not original.get('input'):raise ValueError('尚无固定证据，请重新发起分析')
+        if original['input'].get('account_changed') or (original['input'].get('account_version') and original['input']['account_version']!=account_version(db)):
+            raise ValueError('原研究对应的账户已变化，请重新采集分析，不能按旧证据补算')
         if shanghai_now()-datetime.fromisoformat(original['input']['captured_at'])>timedelta(hours=6):raise ValueError('证据超过6小时，请重新采集分析')
         config=read_model()
         if not config:raise ValueError('模型尚未配置')
@@ -1286,6 +1357,7 @@ def create_app(data_dir=None):
     workbench_features=install_workbench(app,db,lambda:analysis_assets()[1],read_model)
     from dashboard import install as install_dashboard
     cached_quote=install_dashboard(app,db,analysis_assets,lambda *args:stock_quote(*args),lambda *args:fund_quote(*args),shanghai_now,calendar)
+    app.state.chat_quote=cached_quote
     from action_plans import install as install_action_plans
     action_features=install_action_plans(app,db,analysis_assets,cached_quote,shanghai_now,calendar,read_model,
         shared_model_request,collect_analysis_input,lambda *args:collect_research(*args),lambda *args:daily_history(*args),analysis_tasks,
@@ -1293,6 +1365,9 @@ def create_app(data_dir=None):
     app.state.action_features=action_features
     from operations import install as install_operations
     install_operations(app,db,runtime)
+    from chat import install as install_chat
+    install_chat(app,db,analysis_assets,read_model,shared_model_request,
+                 transaction_connection,frozen_model,analysis_tasks,calendar,shanghai_now)
     dist=ROOT/'frontend'/'dist'
     if dist.exists(): app.mount('/',StaticFiles(directory=dist,html=True),name='web')
     return app

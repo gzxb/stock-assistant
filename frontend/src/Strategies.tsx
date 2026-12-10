@@ -1,4 +1,5 @@
 import React,{useEffect,useState} from 'react';
+import ChatEntry from './ChatEntry';
 import {Assessment,WatchList} from './Workbench';
 
 async function api(path:string,body?:any){
@@ -31,6 +32,7 @@ export default function Strategies({visible}:{visible:boolean}){
       {message&&<div className="notice" role="status">{message}</div>}
       {!assets.length?<p className="muted">暂无持仓。</p>:<div className="strategy-list">{[false,true].map(fund=><section key={String(fund)}><h3>{fund?'基金配置用途（含 ETF）':'股票持有策略'}</h3>{fund&&<p className="muted">关注资产补充、持仓重叠和配置比例。配置用途不代表实际风险等级，也不等于对冲；调整计划供下次分析参考。</p>}{assets.map((item,index)=>({item,index})).filter(({item})=>isFund(item)===fund).map(({item,index})=><article key={[item.market,item.kind,item.code].join('|')} className="strategy-item">
         <div className="strategy-title"><strong>{item.name||'未命名'} · {item.code}</strong><span>当前持有 {item.quantity}</span></div>
+        <ChatEntry securityKey={[item.market,item.kind,item.code].join('|')}/>
         {assessments.filter(a=>a.key===[item.market,item.kind,item.code].join('|')).map(a=><Assessment key={a.key} item={a} onChange={load}/>)}
         {!assessments.some(a=>a.key===[item.market,item.kind,item.code].join('|'))&&<p>尚无可采纳的 AI 评估。请使用新版手动分析；旧报告不会自动改写为策略。</p>}
         <div className="strategy-fields">

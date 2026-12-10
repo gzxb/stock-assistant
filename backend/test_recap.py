@@ -20,7 +20,7 @@ def run_immediate(coroutine):
 
 class RecapScheduleTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(dir=Path(__file__).parent.parent)
+        self.temp = tempfile.TemporaryDirectory()
         self.app = create_app(self.temp.name)
         self.routes = {(route.path, method): route.endpoint for route in self.app.routes
                        for method in getattr(route, 'methods', [])}

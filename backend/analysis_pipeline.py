@@ -18,6 +18,8 @@ def stable(value):
     return value
 
 async def analyze(evidence,config,system,task,request,persist,reusable=None):
+    from capital_flows import INSTRUCTION
+    system+=' '+INSTRUCTION
     evidence['consistency_checks']=check(evidence)
     system+=' daily_recap只在当日复盘任务中提供；手动分析缺少该字段是正常情况，不是昨日记录缺失。昨日依据查看daily_basis，区分已有复盘和历史事实档案。数据限制只列影响当前建议的事项，用普通中文说明影响；不要向用户展示内部字段名或把所有未接入能力重复列为待办。'
     system+=' decision_framework为程序整理的带日期指标，不是新的独立事实。直接股票仓位不等于总权益风险，历史披露情景和未知穿透不能当实时精确仓位。基金按用途比较指数、费用和同区间表现，说明选择高费率基金的理由；净值已反映基金费用，不能重复扣费。长期、波段和短期分别使用质量估值、量价强弱、催化流动性，不用统一分数决定买卖。'
@@ -67,7 +69,7 @@ async def analyze(evidence,config,system,task,request,persist,reusable=None):
         if memory.get('mode')=='quick':
             current=[{k:v for k,v in a.items() if k not in ('research','daily_history')} for a in assets]
             for item,original in zip(current,assets):
-                item['research']={k:v for k,v in original.get('research',{}).items() if k in ('valuation','valuation_history','industry_history','financial_trends','fund_allocation','fund_performance')}
+                item['research']={k:v for k,v in original.get('research',{}).items() if k in ('capital_flow','industry_capital_flow','valuation','valuation_history','industry_history','financial_trends','fund_allocation','fund_performance')}
             payload=model_evidence(dict(captured_at=snapshot['captured_at'],assets=current,
                 available_funds=snapshot.get('available_funds'),valuation_summary=snapshot.get('valuation_summary'),
                 benchmarks=snapshot.get('benchmarks'),fund_overlap=snapshot.get('fund_overlap'),
@@ -136,7 +138,7 @@ async def analyze(evidence,config,system,task,request,persist,reusable=None):
             data={k:v for k,v in asset.items() if k!='research'}
             data['research']={k:v for k,v in asset.get('research',{}).items() if k in (
                 'announcement_pdfs','financial_trends','fund_allocation','fund_performance',
-                'valuation','valuation_history','fund_profile','fund_rules','fund_holdings')}
+                'valuation','valuation_history','capital_flow','industry_capital_flow','fund_profile','fund_rules','fund_holdings')}
             if 'fund_history' in asset.get('research',{}):data['research']['fund_history']=asset['research']['fund_history']
             checks.append(data)
         payload=model_evidence(dict(captured_at=snapshot['captured_at'],assets=checks,

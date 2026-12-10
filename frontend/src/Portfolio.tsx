@@ -1,4 +1,5 @@
 import React,{useEffect,useState} from 'react';
+import ChatEntry from './ChatEntry';
 
 async function api(path:string,body?:any){
   const response=await fetch('/api/'+path,body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json','X-Stock-Client':'local-ui'},body:JSON.stringify(body)});
@@ -58,6 +59,7 @@ export default function Portfolio({visible,onPage}:{visible:boolean;onPage:(page
 
   const stocks=snapshot?.positions||[];
   return <section className="portfolio-page" style={{display:visible?'block':'none'}}>
+    <ChatEntry/>
     <section className="card">
       <div className="alert-heading"><div><small>当前起点与后续账本</small><h2>持仓与资金</h2></div><span className="monitor-status">{snapshot?'持仓日期 '+snapshot.date:'尚未建立持仓起点'}</span></div>
       {message&&<div className="notice" role="status">{message}</div>}

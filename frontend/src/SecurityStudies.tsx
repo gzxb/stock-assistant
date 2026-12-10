@@ -1,4 +1,5 @@
 import React from 'react';
+import ChatEntry from './ChatEntry';
 import {HoldingReview} from './InvestmentReasoning';
 
 const actions:any={buy:'买入',add:'加仓',reduce:'减仓',exit:'退出',hold:'持有',observe:'观察'};
@@ -16,6 +17,7 @@ export default function SecurityStudies({plan,names}:{plan:any,names:any[]}){
    const p=s.proposal;
    return <div className="action-item" key={s.key}>
     <b>{label(s.key)} · {s.key.split('|').pop()}</b>
+    <ChatEntry securityKey={s.key} reportTaskId={'plan:'+plan.id}/>
     <p>{s.status==='completed'?(s.reused?'已复用有效研究':'研究已完成'):s.status==='failed'?'研究失败':s.status==='pending'?'等待研究':'正在研究'}{s.status==='completed'&&p&&` · 本次研究：${actions[p.action]||'观察'}`}{s.status==='completed'&&p?.direction&&p.direction!==p.action&&` · 后续方向：${actions[p.direction]||'观察'}`}</p>
     {s.error&&<p className="notice">{s.error}</p>}
     {s.status==='completed'&&p&&<details><summary>查看单证券研究依据</summary>

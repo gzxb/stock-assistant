@@ -1,4 +1,5 @@
 import React from 'react';
+import ChatEntry from './ChatEntry';
 
 export const researchNames:Record<string,string>={
   fund_performance:'基金含分红收益与风险',fund_comparisons:'基金收益相关性',
@@ -41,7 +42,7 @@ function Dataset({name,data}:{name:string;data:any}){
 }
 export default function ResearchEvidence({input}:{input:any}){
   if(!input)return null;
-  return <>
+  return <><ChatEntry/>
     {input.analysis_memory&&<section className="notice"><strong>{input.analysis_memory.mode==='quick'?'日内快速更新':input.analysis_memory.mode==='incremental'?'按标的增量研究':'完整研究复核'}</strong><p>{input.analysis_memory.reason}。基础记录：{input.analysis_memory.basis_date||'历史日期待核实'} · {input.analysis_memory.basis_kind==='previous_recap'?'已有复盘':'历史事实档案（非补写复盘）'}。</p>{input.analysis_memory.assessments?.length>0&&<details><summary>查看引用的逐标的研究（{input.analysis_memory.assessments.length}只）</summary>{input.analysis_memory.assessments.map((a:any)=><p key={a.key}>{a.asset.name||a.asset.code} · {a.asset.code} · 研究于 {new Date(a.captured_at).toLocaleString('zh-CN')} · 来源记录 {a.record_id}</p>)}</details>}{input.analysis_memory.full_analysis_at&&<p>沿用完整研究时间：{new Date(input.analysis_memory.full_analysis_at).toLocaleString('zh-CN')}；本次使用最新采集的报价。研究资料按缓存周期检查，不保证即时覆盖新公告。</p>}</section>}
     {input.analysis_pipeline&&<section className="notice" aria-label="分层分析进度"><strong>分层分析 · {input.analysis_pipeline.stages.filter((s:any)=>s.status==='completed').length} 个阶段已完成</strong><p>{input.analysis_memory?.mode==='quick'?'沿用完整研究，结合本次行情一次生成更新建议。':'市场摘要 → 每个标的独立研究 → 组合汇总。单标的分析直接完成，无需额外汇总。'}</p>{input.analysis_pipeline.stages.map((s:any)=><details key={s.id}><summary>{s.label} · {({running:'进行中',completed:'已完成',failed:'失败',cancelled:'已取消'} as any)[s.status]||s.status}</summary><p>{s.error||s.assessment_error}</p>{s.research_reused&&<p>引用已有完整研究 · 原采集时间 {s.research_captured_at} · 来源记录 {s.source_record_id}；本次组合另用最新行情核对。</p>}{s.reused&&<p>复用同模型、相同有效输入的结果 · 原完成时间 {s.finished_at}</p>}{s.result&&<div style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere'}}>{s.result}</div>}</details>)}</section>}
     {input.research_coverage?.sources&&<details style={{marginTop:16}}><summary>数据质量与缺项</summary><p className="muted">取数成功不代表字段齐全、实时或覆盖完整。以下检查保留在本次分析证据中。</p><div className="tablewrap"><table><thead><tr><th>证券 / 范围</th><th>数据</th><th>状态</th><th>最新来源日期</th><th>待核对</th></tr></thead><tbody>{input.research_coverage.sources.map((r:any,i:number)=><tr key={i}><td>{r.code}</td><td>{researchNames[r.dataset]||r.dataset}</td><td>{r.status==='available'?'已取得':'不可用'}</td><td>{r.latest_source_date||'未提供'}</td><td>{r.reason||r.issues?.join('；')||'—'}</td></tr>)}</tbody></table></div></details>}

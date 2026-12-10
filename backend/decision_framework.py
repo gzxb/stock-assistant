@@ -1,5 +1,6 @@
 """Dated, deterministic decision inputs; no ranking model or fabricated exposure."""
 import re
+from datetime import date
 from decimal import Decimal, InvalidOperation
 from investment import key, money
 
@@ -51,7 +52,7 @@ def known_date(value,today):
 
 def build(assets,evidence,cash,preferences,captured_at):
     today=captured_at[:10]; by={key(a):a for a in evidence.get('assets',[])}
-    values={key(a):number(a.get('market_value')) for a in assets};cash=number(cash)
+    values={key(a):number(a.get('market_value')) if a.get('quote_usable') is not False else None for a in assets};cash=number(cash)
     complete=cash is not None and cash>=0 and all(v is not None and v>=0 for v in values.values())
     total=sum((v for v in values.values() if v is not None),Decimal(0))+(cash or 0)
     denominator=total if complete and total>0 else None
@@ -100,6 +101,32 @@ def build(assets,evidence,cash,preferences,captured_at):
                 metric('完整日线成交量比',history.get('latest_volume_vs_previous_20'),'倍','daily_history',history.get('end_date'))
                 metric('样本最大收盘回撤',history.get('max_close_drawdown_pct'),'%','daily_history',history.get('end_date'),note='仅历史样本，不是个人收益或未来损失上限')
             ceiling=number(preferences.get('single_limit'))
+            for source,label in (('capital_flow','个股'),('industry_capital_flow','行业')):
+                flow=research.get(source) or {}
+                if not usable(flow) or not known_date(flow.get('end_date'),today):continue
+                if (date.fromisoformat(today)-date.fromisoformat(flow['end_date'])).days>4:continue
+                current=flow.get('current_session') or {}
+                if current.get('date')==today:
+                    note='供应商成交分类估算；当日累计可能延迟修订，不证明真实机构意图'
+                    metric(label+'当日主力净额',current.get('main_net_cny'),'元',source,today,note=note)
+                    metric(label+'当日主力净额占成交额',current.get('main_share_pct'),'%',source,today,note=note)
+                elif (flow.get('latest') or {}).get('date')==flow.get('end_date'):
+                    metric(label+'最近公布主力净额',(flow.get('latest') or {}).get('main_net_cny'),'元',source,flow['end_date'],note='非今日数据，不能解释为当前资金方向')
+                for window in ('5','10','20'):
+                    sample=flow.get('windows',{}).get(window) or {}
+                    if sample.get('status')!='available' or not known_date(sample.get('end_date'),today):continue
+                    metric(label+window+'日主力净额',sample.get('main_net_cny'),'元',source,sample['end_date'],note='完整交易日样本合计；不直接比较个股与行业绝对金额')
+                    metric(label+window+'日每日主力占比均值',sample.get('mean_daily_main_share_pct'),'%',source,sample['end_date'],note='每日占比算术均值，非区间成交额加权比例；供应商估算')
+            own=research.get('capital_flow') or {};sector_flow=research.get('industry_capital_flow') or {}
+            for window in ('5','10','20'):
+                left=own.get('windows',{}).get(window) or {};right=sector_flow.get('windows',{}).get(window) or {}
+                if not (usable(own) and usable(sector_flow) and left.get('status')==right.get('status')=='available'):continue
+                if not left.get('dates') or left['dates']!=right.get('dates') or not known_date(left.get('end_date'),today):continue
+                if (date.fromisoformat(today)-date.fromisoformat(left['end_date'])).days>4:continue
+                l=number(left.get('mean_daily_main_share_pct'));r=number(right.get('mean_daily_main_share_pct'))
+                if l is not None and r is not None:
+                    metric(window+'日主力占比均值相对行业',l-r,'百分点','capital_flow',left['end_date'],note='相同日期样本的每日占比均值之差，非区间资金流占比差；同供应商估算')
+                    metrics[-1]['supporting_evidence_ids']=[k+':capital_flow',k+':industry_capital_flow']
             excess=max(Decimal(0),(value or 0)-total*ceiling/100) if denominator and ceiling is not None else None
             stocks.append(dict(key=k,code=a['code'],name=a.get('name',a['code']),industry=industry or '未确认',
                 strategy=a.get('strategy_basis',{}).get('effective_strategy','pending'),metrics=metrics,weight_pct=ratio(value) if value is not None else None,
@@ -107,6 +134,7 @@ def build(assets,evidence,cash,preferences,captured_at):
                 quote_time=(a.get('quote') or {}).get('source_time'),sellable=a.get('sellable'),
                 execution_note='超限金额仅按本次估值计算，不是委托额；退出/减仓方向与执行价格分开，未核实实时行情、可卖数量、交易状态前不生成订单。',
                 limitations=['指标只作按策略研究的依据，不合成为自动买卖分数。',
+                    '主力资金为成交分类估算，不代表真实机构身份；资料缺失不能当作净卖出。',
                     '金融业现金流和负债口径不套用普通工业企业标准。' if financial_sector else '行业口径未确认时不计算现金流/利润比。' if not industry else '现金流/利润比不能单独证明盈利质量。',
                     '缺失指标保持未知；未接入实时盘口和未复权价格结构，不虚构最优卖价。']))
             continue

@@ -76,7 +76,7 @@ def calculate(plan, budget, assets, proposals, cash, preferences, today, execute
     funds={key(a):a for a in assets if a['kind']=='fund'}
     allowed=set(plan['fund_keys']) if plan['fund_keys'] else set(funds)
     rows=[];eligible=[]
-    complete=all(a.get('market_value') is not None for a in assets)
+    complete=all(a.get('market_value') is not None and a.get('quote_usable') is not False for a in assets)
     for p in proposals:
         if p['key'] not in funds:continue
         a=funds[p['key']];reason=None

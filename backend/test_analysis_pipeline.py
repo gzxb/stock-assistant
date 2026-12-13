@@ -14,6 +14,8 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
     async def test_isolation_order_progress_and_evidence(self):
         evidence=self.evidence();saved=[];calls=[];active=0;peak=0
         evidence['decision_framework']=dict(version='test',captured_at='2026-11-03',portfolio={'total':'1000'},funds=[],instruction='日期与口径',stocks=[dict(key='SZ|stock|'+str(i),metrics=[dict(evidence_id='SZ|stock|'+str(i)+':financial_trends')]) for i in range(3)])
+        evidence['portfolio_review']=dict(cash_headroom='300',priorities=[
+            dict(key='SZ|stock|'+str(i),name='资产'+str(i),level='holding',reasons=[]) for i in (2,0,1)])
         async def request(config,messages):
             nonlocal active,peak
             payload=json.loads(messages[1]['content'].split('\n\n',1)[1]);calls.append(payload)
@@ -22,6 +24,7 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         result,model=await analyze(evidence,{},'规则','分析',request,lambda e:saved.append(copy.deepcopy(e)))
         self.assertEqual(len(calls),5);self.assertLessEqual(peak,2)
         self.assertNotIn('assets',calls[0])
+        self.assertEqual([payload['assets'][0]['code'] for payload in calls[1:4]],['2','0','1'])
         for payload in calls[1:4]:
             self.assertEqual(len(payload['assets']),1)
             self.assertIn('evidence_id',payload['assets'][0]['research']['financial_trends'])
@@ -29,6 +32,10 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn('portfolio',frame)
             self.assertEqual(len(frame['stocks']),1)
             self.assertEqual(frame['stocks'][0]['metrics'][0]['evidence_id'],'SZ:'+payload['assets'][0]['code']+':financial_trends')
+            constraint=payload['portfolio_review']
+            self.assertNotIn('priorities',constraint)
+            self.assertEqual(constraint['priority']['key'],'SZ|stock|'+payload['assets'][0]['code'])
+            self.assertEqual(constraint['cash_headroom'],'300')
         self.assertEqual(calls[-1]['decision_framework']['portfolio']['total'],'1000')
         self.assertEqual(len(calls[-1]['security_reports']),3)
         self.assertEqual(evidence['analysis_pipeline']['status'],'completed')

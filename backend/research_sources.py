@@ -6,6 +6,8 @@ import time
 from html import unescape
 from decimal import Decimal, InvalidOperation
 from datetime import datetime
+from functools import lru_cache
+from statistics import median
 from threading import Lock
 import httpx
 from concurrent.futures import Future
@@ -17,6 +19,9 @@ _inflight={}
 _failures={}
 
 def now():return datetime.now(TZ).isoformat()
+
+def announcement_risk_keywords(title):
+    return [word for word in ('退市','风险警示','立案','处罚','诉讼','担保','减持','亏损') if word in title]
 
 def request(url,params=None):
     response=httpx.get(url,params=params,timeout=12,follow_redirects=True,
@@ -117,7 +122,7 @@ def announcements(code,market):
         title=str(row['title'])[:300]
         items.append(dict(title=title,date=row['notice_date'][:10],article_id=article,
             url=f'https://data.eastmoney.com/notices/detail/{code}/{article}.html',
-            risk_keywords=[w for w in ('退市','风险警示','立案','处罚','诉讼','担保','减持','亏损') if w in title]))
+            risk_keywords=announcement_risk_keywords(title)))
     return dict(source='东方财富公告索引',url=url,items=items,
         scope='最近20条索引，不是完整公告库；仅取得标题，风险关键词是检索线索，尚未阅读公告正文。')
 
@@ -166,8 +171,12 @@ def announcement_texts(code,market):
         items=results,selection='兼顾最新事件、定期报告、经营审计说明和风险公告，最多5条；仅覆盖当前索引内选取资料。',
         notes='保存供应商返回文本片段，受分页和长度上限限制；未执行PDF全文核验，禁止把未取得部分推断为不存在。')
 
+VALUATION_API='https://datacenter-web.eastmoney.com/api/data/v1/get'
+VALUATION_FIELDS=(('pe_ttm','PE_TTM'),('pb','PB_MRQ'))
+
+
 def valuation_history(code,market):
-    payload=request('https://datacenter-web.eastmoney.com/api/data/v1/get',
+    payload=request(VALUATION_API,
         dict(reportName='RPT_VALUEANALYSIS_DET',columns='ALL',filter=f'(SECURITY_CODE="{code}")',
              pageSize=250,pageNumber=1,sortColumns='TRADE_DATE',sortTypes=-1)).json()
     rows=payload['result']['data']
@@ -182,7 +191,7 @@ def valuation_history(code,market):
         observations.append(dict(date=day,pe_ttm=numeric(row.get('PE_TTM')),pb=numeric(row.get('PB_MRQ'))))
     observations.sort(key=lambda r:r['date'])
     percentiles={}
-    for field in ('pe_ttm','pb'):
+    for field,_ in VALUATION_FIELDS:
         valid=[Decimal(r[field]) for r in observations if r[field] is not None and Decimal(r[field])>0]
         current=observations[-1][field]
         percentile=None
@@ -194,6 +203,71 @@ def valuation_history(code,market):
         industry=rows[0].get('BOARD_NAME'),percentiles=percentiles,observations=observations,
         source_industry_code=rows[0].get('ORIG_BOARD_CODE'),
         notes='最近最多250个交易日样本；分位为正有效样本中小于等于当前值的比例，非上市以来分位。负PE/PB不计算分位，少于20个有效样本不计算；供应商可能调整历史口径。')
+
+
+@lru_cache(maxsize=64)
+def valuation_cohort(board, industry, session, cache_window):
+    """Fetch a complete vendor industry snapshot, shared by stocks on the same date."""
+    params=dict(reportName='RPT_VALUEANALYSIS_DET',
+                columns='SECURITY_CODE,TRADE_DATE,ORIG_BOARD_CODE,BOARD_NAME,PE_TTM,PB_MRQ',
+                filter=f"""(ORIG_BOARD_CODE="{board}")(TRADE_DATE='{session}')""",
+                pageSize=100,sortColumns='SECURITY_CODE',sortTypes=1)
+
+    def fetch(page):
+        result=request(VALUATION_API,{**params,'pageNumber':page}).json().get('result')
+        if not isinstance(result,dict) or not isinstance(result.get('data'),list):
+            raise ValueError('行业估值数据未返回')
+        return result
+
+    first=fetch(1)
+    count=first.get('count')
+    if type(count) is not int or not 1<=count<=800:
+        raise ValueError('行业样本规模未通过校验')
+    rows=first['data'][:]
+    for page in range(2,(count+99)//100+1):
+        part=fetch(page)
+        if part.get('count')!=count:
+            raise ValueError('行业样本规模在采集期间变化')
+        rows.extend(part['data'])
+    observed={}
+    for row in rows:
+        code=row.get('SECURITY_CODE')
+        if (not isinstance(code,str) or not re.fullmatch(r'\d{6}',code) or code in observed or
+            str(row.get('TRADE_DATE',''))[:10]!=session or str(row.get('ORIG_BOARD_CODE'))!=board or
+            row.get('BOARD_NAME')!=industry):
+            raise ValueError('行业样本存在重复，或日期及分类不一致')
+        observed[code]={field:numeric(row.get(column)) for field,column in VALUATION_FIELDS}
+    if len(observed)!=count:
+        raise ValueError('行业估值分页不完整')
+    return observed
+
+
+def peer_valuation(code,market):
+    own=collect('valuation_history',code,market)
+    board=str(own.get('source_industry_code') or '')
+    industry=own.get('industry')
+    session=own.get('end_date','')
+    if (market not in ('SH','SZ') or own.get('status')!='available' or own.get('stale') or
+        not re.fullmatch(r'\d{3,4}',board) or not industry or
+        not re.fullmatch(r'\d{4}-\d{2}-\d{2}',session)):
+        raise ValueError('个股同日行业归属未确认')
+    rows=valuation_cohort(board,industry,session,int(time.monotonic())//1800)
+    if code not in rows:
+        raise ValueError('行业样本未找到该证券')
+    metrics={}
+    for field,_ in VALUATION_FIELDS:
+        current=rows[code][field]
+        peers=[Decimal(row[field]) for identity,row in rows.items()
+               if identity!=code and row[field] is not None and Decimal(row[field])>0]
+        comparable=len(peers)>=5
+        peer_median=median(peers) if comparable else None
+        relative=(Decimal(current)/peer_median-1)*100 if comparable and current is not None and Decimal(current)>0 else None
+        metrics[field]=dict(current=current,median=str(peer_median) if comparable else None,
+                            premium_pct=str(relative.quantize(Decimal('.01'))) if relative is not None else None,
+                            samples=len(peers))
+    return dict(source='东方财富同日行业估值',url=f'https://quote.eastmoney.com/bk/90.BK{board.zfill(4)}.html',
+                industry=industry,end_date=session,peer_count=len(rows)-1,metrics=metrics,
+                notes='按供应商同日行业分类比较，剔除本股；PE为TTM，PB为最近报告期。每项至少5只正值同行才计算中位数；个股倍数为非正值时不计算溢折价。行业估值差异可能反映盈利、成长或风险差异。')
 
 FINANCIALS={
  'income':('RPT_DMSK_FN_INCOME',{'TOTAL_OPERATE_INCOME':'营业总收入','PARENT_NETPROFIT':'归母净利润','OPERATE_PROFIT':'营业利润'}),
@@ -491,7 +565,7 @@ def fund_allocation(code,market):
         notes='按披露报告期列出股票、债券和现金占净比，不是实时仓位。各比例不保证合计100%，不归一化或反推其他资产；未列出项目视为未知。联接基金持有的ETF及FOF持有的基金不等同于直接股票，此数据不能替代全资产穿透，也不能证明对冲效果。')
 
 LOADERS={'announcements':announcements,'valuation':valuation,'benchmark':benchmark,
-         'announcement_texts':announcement_texts,'valuation_history':valuation_history,
+         'announcement_texts':announcement_texts,'valuation_history':valuation_history,'peer_valuation':peer_valuation,
          'industry_history':industry_history,'linked_holdings':linked_holdings,'fof_holdings':fof_holdings,'fund_lookthrough':fund_lookthrough,
          'fund_profile':fund_profile,'fund_holdings':fund_holdings,'fund_history':fund_history,'fund_allocation':fund_allocation,
          **{kind:(lambda code,market,kind=kind:financial(code,market,kind)) for kind in FINANCIALS}}

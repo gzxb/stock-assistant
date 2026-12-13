@@ -1,6 +1,6 @@
 import React from 'react';
 
-const sources:Record<string,string>={financial_trends:'财务趋势',income:'利润表',cashflow:'现金流',balance:'资产负债表',valuation_history:'历史估值',daily_history:'历史行情',industry_history:'行业行情',announcement_pdfs:'公告原文',official_announcements:'官方公告',announcement_texts:'公告正文',execution_prices:'未复权成交价格'};
+const sources:Record<string,string>={financial_trends:'财务趋势',income:'利润表',cashflow:'现金流',balance:'资产负债表',valuation_history:'历史估值',peer_valuation:'同日同行估值',daily_history:'历史行情',industry_history:'行业行情',announcement_pdfs:'公告原文',official_announcements:'官方公告',announcement_texts:'公告正文',execution_prices:'未复权成交价格'};
 
 export function HoldingReview({row}:{row:any}){
  if(row.kind==='fund'||row.research_status==='failed'||row.action==='exit')return null;

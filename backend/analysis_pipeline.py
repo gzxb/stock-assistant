@@ -8,6 +8,8 @@ from assessments import instruction as assessment_instruction,parse as parse_ass
 from model_errors import AnalysisRequestError
 from evidence_checks import check
 from decision_framework import for_analysis
+from investment import key
+from portfolio_review import for_security
 
 def compact(value):return json.dumps(value,ensure_ascii=False,separators=(',',':'))
 
@@ -23,8 +25,10 @@ async def analyze(evidence,config,system,task,request,persist,reusable=None):
     evidence['consistency_checks']=check(evidence)
     system+=' daily_recap只在当日复盘任务中提供；手动分析缺少该字段是正常情况，不是昨日记录缺失。昨日依据查看daily_basis，区分已有复盘和历史事实档案。数据限制只列影响当前建议的事项，用普通中文说明影响；不要向用户展示内部字段名或把所有未接入能力重复列为待办。'
     system+=' decision_framework为程序整理的带日期指标，不是新的独立事实。直接股票仓位不等于总权益风险，历史披露情景和未知穿透不能当实时精确仓位。基金按用途比较指数、费用和同区间表现，说明选择高费率基金的理由；净值已反映基金费用，不能重复扣费。长期、波段和短期分别使用质量估值、量价强弱、催化流动性，不用统一分数决定买卖。'
+    system+=' 先看portfolio_review的资金和集中度约束，再用单标的证据评估。上限用于约束，配置目标需要独立依据。daily_recap.tracked_theses中的原判断和用户记录用于复查，区分条件已到期、经证据核实触发、仍缺证据；仅有价格变化不能推断投资逻辑失效。'
     assets=evidence.get('assets',[])
-    snapshot={k:v for k,v in evidence.items() if k not in ('analysis_pipeline','retry_of')}
+    boundary=evidence.get('portfolio_review') or {}
+    snapshot={k:v for k,v in evidence.items() if k not in ('analysis_pipeline','retry_of','review_facts')}
     state=dict(version=1,status='running',snapshot_sha256=hashlib.sha256(compact(snapshot).encode()).hexdigest(),
         started_at=now(),stages=[],max_parallel_assets=2,
         notes='本次固定证据独立分析，不继承无限聊天历史；子任务结果是待核验模型判断。最多两个标的同时分析。')
@@ -69,7 +73,7 @@ async def analyze(evidence,config,system,task,request,persist,reusable=None):
         if memory.get('mode')=='quick':
             current=[{k:v for k,v in a.items() if k not in ('research','daily_history')} for a in assets]
             for item,original in zip(current,assets):
-                item['research']={k:v for k,v in original.get('research',{}).items() if k in ('capital_flow','industry_capital_flow','valuation','valuation_history','industry_history','financial_trends','fund_allocation','fund_performance')}
+                item['research']={k:v for k,v in original.get('research',{}).items() if k in ('capital_flow','industry_capital_flow','valuation','valuation_history','peer_valuation','industry_history','financial_trends','fund_allocation','fund_performance')}
             payload=model_evidence(dict(captured_at=snapshot['captured_at'],assets=current,
                 available_funds=snapshot.get('available_funds'),valuation_summary=snapshot.get('valuation_summary'),
                 benchmarks=snapshot.get('benchmarks'),fund_overlap=snapshot.get('fund_overlap'),
@@ -77,6 +81,7 @@ async def analyze(evidence,config,system,task,request,persist,reusable=None):
                 daily_basis=snapshot.get('daily_basis'),analysis_memory=memory,limitations=snapshot.get('limitations')))
             payload['operation_context']=snapshot.get('operation_context')
             payload['decision_framework']=for_analysis(snapshot.get('decision_framework',{}),'|'.join(str(assets[0].get(k,'')) for k in ('market','kind','code')) if len(assets)==1 else None)
+            payload['portfolio_review']=for_security(boundary,key(assets[0])) if len(assets)==1 else boundary
             prompt=task+'这是日内快速更新。已有评估是此前模型判断，不能当作事实或照抄结论。结合最新行情检查支持、风险、观察与失效条件；说明相对上次研究的变化和未核实事项。研究资料仅在缓存检查间隔内未变，不代表没有新事件。若行情异常或缺少证据，明确要求进一步核查，不据旧结论保证当前建议。'
             asset=assets[0] if len(assets)==1 else None
             if asset:prompt+=assessment_instruction(asset)
@@ -86,6 +91,7 @@ async def analyze(evidence,config,system,task,request,persist,reusable=None):
             return stage['result'],stage['actual_model']
         if len(assets)<=1:
             single={**snapshot,'decision_framework':for_analysis(snapshot.get('decision_framework',{}),'|'.join(str(assets[0].get(k,'')) for k in ('market','kind','code')))}
+            single['portfolio_review']=for_security(boundary,key(assets[0]))
             stage=await call('security','单标的独立分析',model_evidence(single),task+
                 '只分析当前标的，引用来源日期与链接。'+assessment_instruction(assets[0]),assets[0])
             if stage['status']!='completed':raise ValueError('single failed')
@@ -117,6 +123,7 @@ async def analyze(evidence,config,system,task,request,persist,reusable=None):
                 for name,source in data.get('research',{}).items():
                     source['evidence_id']=identity+':'+name
                 payload=model_evidence(dict(captured_at=snapshot['captured_at'],assets=[data],market_summary=excerpt(market),
+                    portfolio_review=for_security(boundary,key(asset)),
                     decision_framework=for_analysis(snapshot.get('decision_framework',{}),'|'.join(str(asset.get(k,'')) for k in ('market','kind','code'))),
                     previous_assessment=archive,
                     daily_basis={**{k:v for k,v in snapshot.get('daily_basis',{}).items() if k not in ('assets','report')},'assets':[a for a in snapshot.get('daily_basis',{}).get('assets',[]) if a.get('key')=='|'.join(str(asset.get(k,'')) for k in ('market','kind','code'))]},
@@ -125,7 +132,9 @@ async def analyze(evidence,config,system,task,request,persist,reusable=None):
                     '独立研究这一个标的，不猜测其他持仓。市场摘要是模型判断，不是原始事实。'
                     '按【当前用户计划】【建议策略/基金用途】【支持证据】【反对证据及风险】【观察条件】【失效条件】【缺项】输出，限1800字。'
                     '事实引用evidence_id、来源日期与链接；建议与用户计划明确分开，不自动修改。基金不用股票长短波段分类。'+assessment_instruction(asset),asset)
-        jobs=[asyncio.create_task(asset_job(i,a)) for i,a in enumerate(assets)]
+        order={row['key']:i for i,row in enumerate(boundary.get('priorities',[]))}
+        ordered=sorted(assets,key=lambda asset:order.get(key(asset),len(order)))
+        jobs=[asyncio.create_task(asset_job(i,a)) for i,a in enumerate(ordered)]
         try:reports=await asyncio.gather(*jobs)
         finally:
             for job in jobs:
@@ -138,7 +147,7 @@ async def analyze(evidence,config,system,task,request,persist,reusable=None):
             data={k:v for k,v in asset.items() if k!='research'}
             data['research']={k:v for k,v in asset.get('research',{}).items() if k in (
                 'announcement_pdfs','financial_trends','fund_allocation','fund_performance',
-                'valuation','valuation_history','capital_flow','industry_capital_flow','fund_profile','fund_rules','fund_holdings')}
+                'valuation','valuation_history','peer_valuation','capital_flow','industry_capital_flow','fund_profile','fund_rules','fund_holdings')}
             if 'fund_history' in asset.get('research',{}):data['research']['fund_history']=asset['research']['fund_history']
             checks.append(data)
         payload=model_evidence(dict(captured_at=snapshot['captured_at'],assets=checks,
@@ -150,6 +159,7 @@ async def analyze(evidence,config,system,task,request,persist,reusable=None):
         payload['daily_basis']=snapshot.get('daily_basis')
         payload['operation_context']=snapshot.get('operation_context')
         payload['decision_framework']=for_analysis(snapshot.get('decision_framework',{}))
+        payload['portfolio_review']=boundary
         payload['research_reuse']=memory
         payload['consistency_checks']=snapshot.get('consistency_checks')
         payload['market_summary']=excerpt(market);payload['security_reports']=[excerpt(r) for r in reports]

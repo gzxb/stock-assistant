@@ -2,12 +2,13 @@ import asyncio
 import copy
 import json
 import tempfile
+import threading
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 import httpx
-from app import create_app
+from app import ClosingConnection, create_app
 from investment import DEFAULTS, key
 from research import TZ
 
@@ -58,7 +59,14 @@ class ActionPlanTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(p['status'],'completed',p.get('error'));return p
     async def test_generate_reuse_preview_no_ledger_mutation(self):
         before=(await self.client.get('/api/portfolio')).json()
-        p=await self.generated()
+        payloads=[]
+        async def capture(config,messages):
+            payloads.append(json.loads(messages[-1]['content'].split('\n')[-1]))
+            return await self.model(config,messages)
+        correlations=dict(items=[dict(left='其他基金甲',right='其他基金乙')])
+        with patch('fund_risk.comparisons',return_value=correlations),patch('app.request_analysis_model',side_effect=capture):
+            p=await self.generated()
+        self.assertNotIn('fund_comparisons',payloads[0]['market_context'])
         self.assertEqual(len(p['calculation']['items']),1)
         self.assertGreater(int(p['calculation']['items'][0]['quantity']),0)
         duplicate=await self.post('action-plans',{});self.assertEqual(p['id'],duplicate['id']);self.assertEqual(self.calls,1)
@@ -85,7 +93,7 @@ class ActionPlanTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r.status_code,400);self.assertEqual(self.calls,0)
     async def test_unconfirmed_cash_fails_before_task_and_can_confirm_same_amount(self):
         import sqlite3
-        with sqlite3.connect(Path(self.temp.name)/'app.db') as c:
+        with sqlite3.connect(Path(self.temp.name)/'app.db',factory=ClosingConnection) as c:
             c.execute("UPDATE settings SET body=? WHERE id='funds_estimate'",(json.dumps(dict(amount='10000',updated_at=self.now.isoformat(),transaction_version=None)),))
         before=(await self.client.get('/api/action-plans')).json()['plans']
         with patch('app.stock_quote',side_effect=AssertionError('应在获取行情前阻止')):
@@ -110,15 +118,70 @@ class ActionPlanTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(pv['selectable'])
     async def test_submitted_requires_selected_plan(self):
         p=await self.generated()
-        r=await self.client.post('/api/action-plans/'+p['id']+'/feedback',headers=self.headers,json=dict(key='SZ|stock|000001',state='submitted'))
+        path='action-plans/'+p['id'];asset='SZ|stock|000001'
+        r=await self.client.post('/api/'+path+'/feedback',headers=self.headers,json=dict(key=asset,state='submitted'))
         self.assertEqual(r.status_code,400)
-        preview=await self.post('action-plans/'+p['id']+'/preview',dict(selected=['SZ|stock|000001']))
-        await self.post('action-plans/'+p['id']+'/select',dict(token=preview['token']))
-        await self.post('action-plans/'+p['id']+'/feedback',dict(key='SZ|stock|000001',state='submitted'))
-        r=await self.client.post('/api/action-plans/'+p['id']+'/select',headers=self.headers,json=dict(token=preview['token']))
+        preview=await self.post(path+'/preview',dict(selected=[asset]))
+        await self.post(path+'/select',dict(token=preview['token']))
+        await self.post(path+'/feedback',dict(key=asset,state='submitted'))
+        r=await self.client.post('/api/'+path+'/select',headers=self.headers,json=dict(token=preview['token']))
         self.assertEqual(r.status_code,400)
-        r=await self.client.post('/api/action-plans',headers=self.headers,json={})
-        self.assertEqual(r.status_code,400)
+        before=(await self.client.get('/api/transactions')).json()
+        self.now+=timedelta(microseconds=1)
+        fresh=await self.generated()
+        self.assertNotEqual(fresh['id'],p['id'])
+        self.assertEqual((await self.post('action-plans',{}))['id'],fresh['id'])
+        self.now+=timedelta(microseconds=1)
+        retry=await self.post(path+'/retry',dict(mode='finish'))
+        self.assertEqual((await self.wait(retry['id']))['status'],'completed')
+        old=(await self.client.get('/api/'+path)).json()
+        self.assertEqual(old['execution_calculation']['items'][0]['feedback']['state'],'submitted')
+        self.assertEqual((await self.client.get('/api/action-plans')).json()['selected']['id'],p['id'])
+        self.assertEqual((await self.client.get('/api/transactions')).json(),before)
+    async def test_refresh_preserves_concurrent_selection_and_fill_quantity(self):
+        plan=await self.generated()
+        path='action-plans/'+plan['id']
+        asset='SZ|stock|000001'
+        preview=await self.post(path+'/preview',dict(selected=[asset],quantities={asset:'100'}))
+        entered=threading.Event();release=threading.Event()
+
+        def slow_quote(code,market):
+            entered.set()
+            if not release.wait(10):raise TimeoutError('test quote was not released')
+            return dict(code=code,price='10',previous_close='10',source_time=self.now.isoformat())
+
+        with patch('app.stock_quote',side_effect=slow_quote):
+            recheck=asyncio.create_task(self.post(path+'/recheck',{}))
+            try:
+                self.assertTrue(await asyncio.to_thread(entered.wait,5))
+                await self.post(path+'/select',dict(token=preview['token']))
+            finally:
+                release.set()
+                refreshed=await recheck
+        self.assertEqual(refreshed['selected_calculation']['items'][0]['quantity'],'100')
+        self.assertEqual(refreshed['execution_calculation']['items'][0]['quantity'],'200')
+        trade=await self.post('transactions/preview',dict(date='2026-11-04',market='SZ',kind='stock',code='000001',action='buy',quantity='100',amount='1000',fee='5',tax='0'))
+        confirmed=await self.post('transactions/confirm',dict(token=trade['token']))
+        linked=await self.post(path+'/feedback',dict(key=asset,state='unselected',record_id=confirmed['record']['record_id']))
+        self.assertEqual(linked['execution_calculation']['items'][0]['feedback']['state'],'completed')
+
+    async def test_submission_requires_current_execution_conditions(self):
+        plan=await self.generated()
+        path='action-plans/'+plan['id']
+        asset='SZ|stock|000001'
+        preview=await self.post(path+'/preview',dict(selected=[asset]))
+        await self.post(path+'/select',dict(token=preview['token']))
+        current=(await self.client.get('/api/'+path)).json()
+        self.assertTrue(current['execution_calculation']['items'][0]['feedback']['can_submit'])
+        with patch('app.stock_quote',return_value=dict(code='000001',price='99',source_time=self.now.isoformat())):
+            refreshed=await self.post(path+'/recheck',{})
+        row=refreshed['execution_calculation']['items'][0]
+        self.assertEqual(row['quantity'],'0')
+        self.assertFalse(row['feedback']['can_submit'])
+        response=await self.client.post('/api/'+path+'/feedback',json=dict(key=asset,state='submitted'),headers=self.headers)
+        self.assertEqual(response.status_code,400)
+        self.assertIn('重新预演',response.json()['detail'])
+
     async def test_reminder_requires_real_price_interval(self):
         p=await self.generated()
         await self.post('action-plans/'+p['id']+'/reminder',dict(key='SZ|stock|000001',direction='below',threshold='11'))
@@ -194,7 +257,7 @@ class ActionPlanTests(unittest.IsolatedAsyncioTestCase):
         a=plan['snapshot']['assets'][0]
         evidence=dict(captured_at=self.now.isoformat(),assets=[a],analysis_pipeline=dict(stages=[dict(
             id='asset',status='completed',asset=a,assessment=sample('short_term'),finished_at=self.now.isoformat())]))
-        with sqlite3.connect(Path(self.temp.name)/'app.db') as c:
+        with sqlite3.connect(Path(self.temp.name)/'app.db',factory=ClosingConnection) as c:
             c.execute('INSERT INTO analyses(id,status,scope,requested_at,model,base_url,input_json) VALUES (?,?,?,?,?,?,?)',
                 ('fresh-assessment','completed','security',self.now.isoformat(),'mock','https://example.invalid/v1',json.dumps(evidence)))
         options=(await self.client.get('/api/action-plans/strategies')).json()

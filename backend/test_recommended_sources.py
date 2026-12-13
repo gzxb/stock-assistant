@@ -37,7 +37,8 @@ class RecommendedTests(unittest.TestCase):
     def test_financial_yoy_uses_same_period_and_positive_base(self):
         rows=[{'REPORT_DATE':'2025-09-30','NOTICE_DATE':'2025-10-30','TOTALOPERATEREVE':100,'PARENTNETPROFIT':-10,'ROEJQ':5},
               {'REPORT_DATE':'2026-06-30','NOTICE_DATE':'2026-08-30','TOTALOPERATEREVE':80},
-              {'REPORT_DATE':'2026-09-30','NOTICE_DATE':'2026-10-30','TOTALOPERATEREVE':120,'PARENTNETPROFIT':20,'ROEJQ':7}]
+              {'REPORT_DATE':'2026-09-30','NOTICE_DATE':'2026-10-30','TOTALOPERATEREVE':120,'PARENTNETPROFIT':20,'ROEJQ':7,
+               'NET_INTEREST_MARGIN':1.8,'NONPERLOAN':1.05,'NEWCAPITALADER':13.4}]
         with patch.object(s,'data_rows',return_value=(rows,{})):r=s.financial_trends('000001','SZ')
         changes=r['reports'][-1]['same_period_comparison']
         self.assertEqual(changes['营业收入元']['yoy_pct'],'20.00')
@@ -46,6 +47,8 @@ class RecommendedTests(unittest.TestCase):
         self.assertEqual(changes['加权ROE百分比']['change'],'2')
         self.assertIsNone(changes['加权ROE百分比']['yoy_pct'])
         self.assertIsNone(r['reports'][-1]['values']['毛利率百分比'])
+        values=r['reports'][-1]['values']
+        self.assertEqual([values[key] for key in ('净息差百分比','不良贷款率百分比','资本充足率百分比')],['1.8','1.05','13.4'])
 
     def test_financial_rejects_empty_fields_and_duplicate_reports(self):
         row={'REPORT_DATE':'2026-09-30','TOTALOPERATEREVE':10}

@@ -6,6 +6,7 @@ import unittest
 from datetime import date
 from pathlib import Path
 
+from app import ClosingConnection
 from execution_review import stock_preparation
 from fund_recurring import calculate, settings
 from investment import DEFAULTS, key, size_plan
@@ -58,7 +59,7 @@ class HistoricalFailureApiTests(unittest.IsolatedAsyncioTestCase):
             execution_preparation=dict(reference_quantity='100',target_max_pct='0'))
         p['calculation']['fund_weekly']=dict(status='cash_blocked',status_note='可用资金低于保留金额。',reason='股票失败导致基金未完成',total='0')
         stored=json.dumps(p,ensure_ascii=False)
-        with sqlite3.connect(Path(c.temp.name)/'app.db') as db:
+        with sqlite3.connect(Path(c.temp.name)/'app.db',factory=ClosingConnection) as db:
             db.execute('update settings set body=? where id=?',(stored,'action-plan:'+p['id']))
         calls=c.calls
         for response in ((await c.client.get('/api/action-plans/'+p['id'])).json(),(await c.client.get('/api/action-plans')).json()['plans'][0]):
@@ -67,5 +68,5 @@ class HistoricalFailureApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn('研究失败',response['display_summary'])
             weekly=response['calculation']['fund_weekly'];self.assertEqual(weekly['reason'],weekly['status_note'])
         self.assertEqual(c.calls,calls)
-        with sqlite3.connect(Path(c.temp.name)/'app.db') as db:
+        with sqlite3.connect(Path(c.temp.name)/'app.db',factory=ClosingConnection) as db:
             self.assertEqual(db.execute('select body from settings where id=?',('action-plan:'+p['id'],)).fetchone()[0],stored)

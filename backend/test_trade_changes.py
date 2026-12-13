@@ -4,7 +4,7 @@ import unittest
 from decimal import Decimal
 from pathlib import Path
 from fastapi.testclient import TestClient
-from app import create_app
+from app import ClosingConnection, create_app
 
 
 class TradeChangeTests(unittest.TestCase):
@@ -56,7 +56,7 @@ class TradeChangeTests(unittest.TestCase):
         self.assertEqual(Decimal(self.snapshot()['positions'][0]['diluted_unit_cost']),Decimal('12'))
         with TestClient(create_app(self.temp.name)) as restarted:
             self.assertEqual(restarted.get('/api/portfolio').json()['snapshot'],self.snapshot())
-        with sqlite3.connect(Path(self.temp.name)/'app.db') as c:
+        with sqlite3.connect(Path(self.temp.name)/'app.db',factory=ClosingConnection) as c:
             self.assertEqual(c.execute('SELECT COUNT(*) FROM transaction_changes').fetchone()[0],2)
 
     def test_reject_invalid_delete_quantity_and_date_without_changes(self):

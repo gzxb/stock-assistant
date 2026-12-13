@@ -1,11 +1,38 @@
 import React from 'react';
 import {HoldingReview,SaleComparison} from './InvestmentReasoning';
 import SwingRecovery from './SwingRecovery';
+import {TrackJudgment} from './ThesisReviews';
+import StockFundamentals,{type StockFactors} from './StockFundamentals';
 
 const number=(v:any)=>v==null?'—':Number(v).toLocaleString('zh-CN',{maximumFractionDigits:2});
 const time=(v:any)=>v?new Date(v).toLocaleString('zh-CN'):'未取得';
 const names:any={buy:'买入',add:'加仓',reduce:'减仓',exit:'退出',hold:'持有',observe:'观察'};
 const exitModes:any={risk_exit:'风险优先退出',rebound_exit:'择价退出',rebalance:'超配部分减仓',replacement:'比较后换仓',observe:'先观察，复查后决定'};
+
+export function PlanEvidence({row,plan,navigate}:{row:any;plan:any;navigate:(page:string)=>void}){
+ const holding=row.holding_review,exiting=row.exit_review,revisit=row.review_plan;
+ const missing=[...new Set<string>([...(holding?.missing_data||[]),...(revisit?.missing_data||[])])];
+ const invalidations=[...new Set<string>([...(row.invalidations||[]),...(holding?.failure_condition?[holding.failure_condition]:[])])];
+ const failed=row.research_status==='failed',insufficient=holding?.status==='insufficient'||row.fund_decision==='insufficient_data'||missing.length>0;
+ const next=revisit?.check||(missing.length?`补齐并核对${missing.join('、')}，再评估原判断。`:failed?'重新运行该证券研究并核对数据来源。':exiting?.review_condition||holding?.milestone||
+  (row.kind==='stock'?'查看交易所最新公告和定期报告，核对持有依据与失效条件。':'查看基金最新定期报告和配置说明，核对原配置用途与风险。'));
+ const when=revisit?.when||holding?.review_condition||exiting?.review_condition||(failed?'取得研究结果后复查。':insufficient?'补齐关键资料后复查。':'出现新证据时复查，可在跟踪中设置最迟日期。');
+ const origin=plan.proposals?.find((proposal:any)=>proposal.key===row.key)||plan.calculation?.items?.find((proposal:any)=>proposal.key===row.key);
+ return <div className="plan-evidence" id={'plan-evidence-'+row.key} tabIndex={-1}>
+  <p><b>判断依据</b>　{row.reason}</p>
+  {row.portfolio_note&&<p><b>组合取舍</b>　{row.portfolio_note}</p>}
+  <p><b>反证与风险</b>　{row.risks?.join('；')||'本次未形成可核实的反证，复查时补核。'}</p>
+  <p><b>失效条件</b>　{invalidations.join('；')||'待核实原判断的失效条件。'}</p>
+  <p><b>资料缺项</b>　{missing.join('；')||(failed?'本次研究未完成，资料待核对。':insufficient?'当前支持证据不足，按下列路径核对。':'本次研究未列出影响判断的缺项。')}</p>
+  <p><b>复查路径</b>　{next}</p>
+  <p><b>复查时间</b>　{when}</p>
+  {insufficient&&<p className="notice">先完成上述复查。{Number(row.quantity)>0?'当前股数和金额用于检视条件情景。':'证据补齐后再决定是否制定交易条件。'}</p>}
+  {row.evidence_ids?.length>0&&<details><summary>查看研究引用</summary><p>{row.evidence_ids.join('、')} · {time(plan.stages?.find((stage:any)=>stage.key===row.key)?.research_at||plan.research_captured_at)}</p></details>}
+  {plan.status==='completed'&&origin&&!origin.summary_omitted&&origin.research_status!=='failed'&&
+   <TrackJudgment key={plan.id+row.key} kind="plan" identity={plan.id} securityKey={row.key}
+    condition={revisit?.when||holding?.failure_condition||exiting?.exit_trigger||invalidations[0]||''} nextStep={next} navigate={navigate}/>}
+ </div>;
+}
 
 function ExitDecision({row,historical}:{row:any,historical:boolean}){
  const review=row.exit_review,recovery=row.recovery_context,basis=review?.reduction_basis;
@@ -34,8 +61,10 @@ function ExitDecision({row,historical}:{row:any,historical:boolean}){
  </div>;
 }
 
-export default function StockActions({calc,plan,selected,onSelect,onDetails}:{calc:any,plan:any,selected:string[],onSelect:(key:string,value:boolean)=>void,onDetails:(key:string)=>void}){
- const rows=calc.items.filter((r:any)=>r.kind==='stock');
+export default function StockActions({calc,plan,selected,onSelect,onDetails,navigate}:{calc:any,plan:any,selected:string[],onSelect:(key:string,value:boolean)=>void,onDetails:(key:string)=>void,navigate:(page:string)=>void}){
+ const order=new Map<string,number>((plan.calculation?.portfolio_review?.priorities||[]).map((row:any,i:number)=>[row.key,i]));
+ const factors=new Map<string,StockFactors>((plan.calculation?.decision_framework?.stocks||[]).map((stock:StockFactors)=>[stock.key,stock]));
+ const rows=calc.items.filter((r:any)=>r.kind==='stock').sort((a:any,b:any)=>(order.get(a.key)??Infinity)-(order.get(b.key)??Infinity));
  if(!rows.length)return null;
  const active=rows.filter((r:any)=>['buy','add','reduce','exit'].includes(r.action)&&Number(r.quantity)>0);
  return <div className="stock-actions"><h3>股票操作建议</h3>
@@ -47,17 +76,16 @@ export default function StockActions({calc,plan,selected,onSelect,onDetails}:{ca
   const verb=['buy','add'].includes(r.action)?'买入':'卖出';
   const targetUnmet=r.target_check?.met===false;
   const state=r.research_status==='failed'?'研究失败，待重新评估':plan.input_changed?'原方案已失效':plan.sizing_refresh_required?'原数量待重算':plan.validity==='review'?'报价待刷新核对':targetUnmet?'部分减持，目标未完成':({ready:'生成时条件满足',conditional:'等待价格或交易条件',waiting_review:'先等待条件或完成比较',awaiting_execution:'执行条件待补齐',blocked:'暂不能形成数量',not_selected:'未选入本次预演'} as any)[r.status]||(r.action==='hold'?'继续持有，暂不交易':'观察，暂不交易');
-  const title=(plan.input_changed?'原方案：':'')+(r.research_status==='failed'?'研究失败，待重新评估':qty>0?`${verb} ${number(qty)} 股${r.action==='exit'?' · 退出':r.action==='reduce'?(direction==='exit'?' · 本次减持，后续考虑退出':' · 减仓'):''}`:r.status==='waiting_review'?'本次先等待，暂不卖出':direction==='hold'?'继续持有，暂不加仓':direction==='exit'?'计划退出，执行条件待补齐':direction==='reduce'?'计划减仓，执行条件待补齐':'暂不交易，继续观察');
+  const title=(plan.input_changed?'原判断 · ':'')+(r.research_status==='failed'?'研究失败，待重新评估':r.status==='waiting_review'?'本次先等待，暂不卖出':qty>0?(r.action==='reduce'&&direction==='exit'?'先减仓，后续复查退出条件':`条件${names[r.action]}`):direction==='hold'?'继续持有，暂不加仓':direction==='exit'?'考虑退出，先核对条件':direction==='reduce'?'考虑减仓，先核对条件':'暂不交易，继续观察');
   return <article className="stock-operation" key={r.key} aria-label={r.code+'股票操作建议'}>
    <div className="section-heading"><div><b>{r.name} <small>{r.code}</small></b><h4>{title}</h4></div><span className="operation-status">{state}</span></div>
-   {qty>0?<><div className="operation-facts"><p><small>条件价格</small><strong>{number(r.price_min)}～{number(r.price_max)} 元</strong></p><p><small>参考成交额</small><strong>¥{number(r.amount)}</strong><small>按 {number(r.calculation_price)} 元试算，预计费用 ¥{number(r.fees?.total)}</small></p><p><small>持仓数量情景</small><strong>{number(r.holding_quantity)} → {number(r.after_quantity)} 股</strong>{r.target_max!=null&&<small>目标 {number(r.target_min)}%～{number(r.target_max)}% · 情景占比 {number(r.after_weight)}%</small>}</p></div>
-    <p className="muted">方案报价 {number(r.current_price)} 元 · {time(r.quote_time)}。价格进入区间也不保证成交。</p></>:<p>{r.action==='hold'?'本次不新增买卖；持有逻辑或风险变化时再评估。':r.note||'尚未形成足够的操作依据。'}</p>}
-   {targetUnmet&&<p className="notice">{r.target_check.note}</p>}
+   <PlanEvidence row={r} plan={plan} navigate={navigate}/>
+   <StockFundamentals stock={factors.get(r.key)}/>
    <ExitDecision row={r} historical={!!plan.input_changed}/>
    <HoldingReview row={r}/>
+   {qty>0?<details className="plan-execution-spec"><summary>查看交易条件与试算</summary><div className="operation-facts"><p><small>条件价格</small><strong>{number(r.price_min)}～{number(r.price_max)} 元</strong></p><p><small>数量与参考成交额</small><strong>{verb} {number(qty)} 股 · ¥{number(r.amount)}</strong><small>按 {number(r.calculation_price)} 元试算，预计费用 ¥{number(r.fees?.total)}</small></p><p><small>持仓数量情景</small><strong>{number(r.holding_quantity)} → {number(r.after_quantity)} 股</strong>{r.target_max!=null&&<small>目标 {number(r.target_min)}%～{number(r.target_max)}% · 情景占比 {number(r.after_weight)}%</small>}</p></div>
+    <p className="muted">方案报价 {number(r.current_price)} 元 · {time(r.quote_time)}。价格进入区间也不保证成交。</p>{targetUnmet&&<p className="notice">{r.target_check.note}</p>}</details>:r.note&&<p className="muted">{r.note}</p>}
    <SwingRecovery row={r}/>
-   {r.portfolio_note&&<p><b>组合安排：</b>{r.portfolio_note}</p>}
-   <details><summary>为什么{names[direction]||'观察'}，什么情况下调整</summary><p>{r.reason}</p>{r.risks?.map((s:string,i:number)=><p key={'risk'+i}>{s}</p>)}{r.invalidations?.map((s:string,i:number)=><p key={i}>{s}</p>)}</details>
    <div className="actions">{qty>0&&<label className="check-label"><input type="checkbox" aria-label={r.code+'选入预演'} checked={selected.includes(r.key)} disabled={plan.input_changed||plan.sizing_refresh_required} onChange={e=>onSelect(r.key,e.target.checked)}/>选入预演</label>}<button onClick={()=>onDetails(r.key)}>{qty>0?'调整股数 / 记录执行':'查看执行缺口与依据'}</button></div>
   </article>;
  })}</div>;

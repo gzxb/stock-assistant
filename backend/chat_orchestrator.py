@@ -31,7 +31,7 @@ portfolio.allocation_check是程序核算：现金有余量不等于应买入；
 '''
 
 
-async def run(session,rid,config,research_config,db,detail,run_record,update_run,message,invoke,validate_call,request_model,frozen_model,clock,current_version=None,account_version=None):
+async def run(session,rid,config,research_config,db,detail,run_record,update_run,message,invoke,validate_call,request_model,frozen_model,clock,reuse_confirmation,current_version=None,account_version=None):
     def now():return clock().isoformat()
     if session['kind']=='temporary':account_version=None
     initial_account_version=account_version() if account_version else None
@@ -209,10 +209,8 @@ async def run(session,rid,config,research_config,db,detail,run_record,update_run
                 await execute(task_tool,task_args,1,prior={**fresh,'reused_from_run':previous['id']})
                 copied+=1;continue
             if old['status']=='completed' and (reusable or tool.permission=='write'):
-                if tool.permission=='write':
-                    token=result.get('confirmation_token')
-                    with db() as c:card=c.execute('SELECT status,expires_at,input_version FROM chat_confirmations WHERE token=? AND session_id=?',(token,session['id'])).fetchone()
-                    if not card or (card[0]!='applied' and (card[0]!='pending' or card[1]<=now() or card[2]!=current_run['input_version'])):continue
+                if tool.permission=='write' and not await reuse_confirmation(session,result.get('confirmation_token')):
+                    continue
                 checked_tool,checked_args=validate_call(session,dict(tool=tool.name,arguments=args))
                 # A carried fact is a reference to its original audited call,
                 # not another tool execution. It consumes no fresh tool slot.

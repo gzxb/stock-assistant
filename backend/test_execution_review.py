@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
+from app import ClosingConnection
 from execution_review import subscription, fund_execution, price_changes, guarded, stock_preparation, previous_context, weekly_changes
 from investment import DEFAULTS, key
 from research import TZ
@@ -144,7 +145,7 @@ class ExecutionApiTests(unittest.IsolatedAsyncioTestCase):
         p['summary']='基金本周暂停'
         p['calculation']['fund_weekly']=dict(status='incomplete',status_note='基金分配未完成，不代表建议暂停。',total='0')
         stored=json.dumps(p,ensure_ascii=False)
-        with sqlite3.connect(Path(c.temp.name)/'app.db') as db:
+        with sqlite3.connect(Path(c.temp.name)/'app.db',factory=ClosingConnection) as db:
             db.execute('UPDATE settings SET body=? WHERE id=?',(stored,'action-plan:'+p['id']))
         before=(await c.client.get('/api/portfolio')).json();calls=c.calls
         with patch('app.request_analysis_model',side_effect=AssertionError('读取方案不能调用模型')):
@@ -155,7 +156,7 @@ class ExecutionApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((prep['reference_quantity'],prep['direction'],prep['target_max_pct']),('500','reduce','5'))
         self.assertIn('分配未完成',current['display_summary']);self.assertNotIn('本周暂停',history['display_summary'])
         self.assertEqual(current['summary'],p['summary'])
-        with sqlite3.connect(Path(c.temp.name)/'app.db') as db:
+        with sqlite3.connect(Path(c.temp.name)/'app.db',factory=ClosingConnection) as db:
             self.assertEqual(db.execute('SELECT body FROM settings WHERE id=?',('action-plan:'+p['id'],)).fetchone()[0],stored)
         self.assertEqual((await c.client.get('/api/portfolio')).json(),before)
 
@@ -165,7 +166,7 @@ class ExecutionApiTests(unittest.IsolatedAsyncioTestCase):
         p['versions'].pop('execution');p.pop('research_snapshot');p.pop('research_notices')
         p['notices']=['原研究生成时的行情提示']
         before=copy.deepcopy(p)
-        with sqlite3.connect(Path(c.temp.name)/'app.db') as db:
+        with sqlite3.connect(Path(c.temp.name)/'app.db',factory=ClosingConnection) as db:
             db.execute('UPDATE settings SET body=? WHERE id=?',(json.dumps(p),'action-plan:'+p['id']))
         state=(await c.client.get('/api/action-plans/'+p['id'])).json()
         self.assertTrue(state['input_changed']);self.assertTrue(state['execution_refresh']['allowed'])
@@ -194,7 +195,7 @@ class ExecutionApiTests(unittest.IsolatedAsyncioTestCase):
         c=self.case;p=await c.generated()
         for field in ('ledger','cash','preferences','sellable','strategies','fund_recurring','framework','rules'):
             changed=copy.deepcopy(p);changed['versions'][field]='changed'
-            with sqlite3.connect(Path(c.temp.name)/'app.db') as db:
+            with sqlite3.connect(Path(c.temp.name)/'app.db',factory=ClosingConnection) as db:
                 db.execute('UPDATE settings SET body=? WHERE id=?',(json.dumps(changed),'action-plan:'+p['id']))
             current=(await c.client.get('/api/action-plans/'+p['id'])).json()
             self.assertFalse(current['execution_refresh']['allowed'],field)
@@ -202,12 +203,12 @@ class ExecutionApiTests(unittest.IsolatedAsyncioTestCase):
                 response=await c.client.post('/api/action-plans/'+p['id']+'/recheck',json={},headers=c.headers)
             self.assertEqual(response.status_code,400)
             self.assertEqual(response.json()['detail'],current['execution_refresh']['note'])
-        with sqlite3.connect(Path(c.temp.name)/'app.db') as db:
+        with sqlite3.connect(Path(c.temp.name)/'app.db',factory=ClosingConnection) as db:
             db.execute('UPDATE settings SET body=? WHERE id=?',(json.dumps(p),'action-plan:'+p['id']))
             db.execute('INSERT OR REPLACE INTO settings VALUES (?,?)',('action-feedback:'+p['id'],json.dumps({'SZ|stock|000001':dict(state='submitted')})))
         current=(await c.client.get('/api/action-plans/'+p['id'])).json()
         self.assertFalse(current['execution_refresh']['allowed']);self.assertIn('待记账',current['execution_refresh']['note'])
-        with sqlite3.connect(Path(c.temp.name)/'app.db') as db:
+        with sqlite3.connect(Path(c.temp.name)/'app.db',factory=ClosingConnection) as db:
             db.execute('DELETE FROM settings WHERE id=?',('action-feedback:'+p['id'],))
         c.now+=timedelta(days=1)
         current=(await c.client.get('/api/action-plans/'+p['id'])).json()

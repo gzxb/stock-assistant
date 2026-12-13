@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from app import ClosingConnection
 from exit_decisions import ExitDecisionError
 from investment import key,parse_proposals
 from investment_reasoning import quality_issues
@@ -80,7 +81,7 @@ class ReasoningApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(p['reasoning_issues']);self.assertEqual(p['proposals'][0]['holding_review']['status'],'supported')
         self.assertEqual(p['calculation']['items'][0]['holding_review'],p['proposals'][0]['holding_review'])
         # Existing provider output without the new fields stays readable and is flagged for review.
-        with sqlite3.connect(Path(c.temp.name)/'app.db') as db:
+        with sqlite3.connect(Path(c.temp.name)/'app.db',factory=ClosingConnection) as db:
             db.execute("DELETE FROM settings WHERE id LIKE 'operation-research:%'")
         p=await c.post('action-plans',dict(force=True));p=await c.wait(p['id'])
         self.assertEqual(p['status'],'completed');self.assertTrue(p['reasoning_issues'])

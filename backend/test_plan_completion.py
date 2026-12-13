@@ -8,7 +8,7 @@ from datetime import date, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
-from app import extract_model_text, create_app
+from app import ClosingConnection, extract_model_text, create_app
 from fund_recurring import calculate, settings
 from investment import DEFAULTS, key, size_plan
 from model_errors import AnalysisRequestError
@@ -149,7 +149,7 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         # No-op saves do not invalidate a newly confirmed cash value.
         await c.post('funds-estimate',dict(amount='10000'));body['expected_revision']=2
         await c.post('fund-execution',body);self.assertTrue((await c.client.get('/api/funds-estimate')).json()['confirmed'])
-        with sqlite3.connect(Path(c.temp.name)/'app.db') as db:
+        with sqlite3.connect(Path(c.temp.name)/'app.db',factory=ClosingConnection) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM transactions").fetchone()[0],0)
 
     async def test_input_or_model_changes_block_resume(self):
@@ -161,7 +161,7 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
     async def test_old_missing_version_is_rule_update_not_execution_change(self):
         c=self.case;p=await c.generated()
         old=copy.deepcopy(p);old['versions'].pop('fund_execution')
-        with sqlite3.connect(Path(c.temp.name)/'app.db') as db:
+        with sqlite3.connect(Path(c.temp.name)/'app.db',factory=ClosingConnection) as db:
             db.execute('UPDATE settings SET body=? WHERE id=?',(json.dumps(old),'action-plan:'+p['id']))
         current=(await c.client.get('/api/action-plans/'+p['id'])).json()
         self.assertIn('规则已更新',current['validity_note']);self.assertNotIn('本周基金执行金额',current['validity_note'])

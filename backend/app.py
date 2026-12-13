@@ -596,12 +596,16 @@ def create_app(data_dir=None):
     @app.get('/api/portfolio')
     def portfolio():
         with db() as c:
-            row=c.execute('SELECT id,body FROM snapshots ORDER BY id DESC LIMIT 1').fetchone()
-            base=c.execute("SELECT body FROM settings WHERE id='ledger_opening'").fetchone()
-            if base:
-                opening=json.loads(base[0])
-                state=replay(opening,[json.loads(r[0]) for r in c.execute('SELECT body FROM transactions ORDER BY rowid')])
-                return dict(revision=row[0] if row else 0,snapshot=state)
+            if not c.in_transaction:c.execute('BEGIN')
+            return read_portfolio(c)
+
+    def read_portfolio(c):
+        row=c.execute('SELECT id,body FROM snapshots ORDER BY id DESC LIMIT 1').fetchone()
+        base=c.execute("SELECT body FROM settings WHERE id='ledger_opening'").fetchone()
+        if base:
+            opening=json.loads(base[0])
+            state=replay(opening,[json.loads(r[0]) for r in c.execute('SELECT body FROM transactions ORDER BY rowid')])
+            return dict(revision=row[0] if row else 0,snapshot=state)
         if row:raise ValueError('持仓起点缺失，请从完整备份恢复')
         return dict(revision=0,snapshot=None)
     @app.get('/api/funds-estimate')
@@ -742,9 +746,13 @@ def create_app(data_dir=None):
         return dict(name=name,source=source,unit_nav=unit_nav,nav_date=nav_date)
 
     def analysis_assets():
-        state=portfolio()['snapshot']
         with db() as c:
-            funds=[json.loads(row[0]) for row in c.execute('SELECT body FROM fund_positions ORDER BY code')]
+            if not c.in_transaction:c.execute('BEGIN')
+            return read_analysis_assets(c)
+
+    def read_analysis_assets(c):
+        state=read_portfolio(c)['snapshot']
+        funds=[json.loads(row[0]) for row in c.execute('SELECT body FROM fund_positions ORDER BY code')]
         separate_fund_codes={str(item['code']) for item in funds}
         assets=[]
         for item in (state or {}).get('positions',[]):
@@ -791,6 +799,29 @@ def create_app(data_dir=None):
 
     from daily_memory import ResearchCache,attach_memory
     research_cache=ResearchCache(db,shanghai_now)
+    def research_portfolio_review(evidence,scope):
+        from portfolio_review import build,read_preferences,saved_risk_facts
+        from investment import key,money
+        current={key(asset):asset for asset in evidence['assets']}
+        disclosures={row['key']:row for row in evidence['decision_framework']['funds']}
+        with db() as c:
+            if not c.in_transaction:c.execute('BEGIN')
+            settings=read_preferences(c)
+            if scope=='security':
+                saved,industries=saved_risk_facts(c)
+                for row in saved:disclosures.setdefault(row['key'],row)
+                for asset in read_analysis_assets(c)[1]:
+                    k=key(asset)
+                    if k in current:continue
+                    row=c.execute('SELECT body FROM settings WHERE id=?',('dashboard-quote:'+':'.join(k.split('|')),)).fetchone()
+                    cached=json.loads(row[0]).get('quote',{}) if row else {}
+                    valid=cached.get('code')==asset['code'] and quote_valid(asset,cached,shanghai_now(),calendar)[0]
+                    current[k]={**asset,'quote_usable':valid,'industry':industries.get(k),
+                        'market_value':money(quote_price(asset,cached)*Decimal(asset['quantity'])) if valid else None}
+        labeled=[{**asset,'industry':asset.get('industry') or (asset.get('research') or {}).get('valuation_history',{}).get('industry')}
+                 for asset in current.values()]
+        return build(labeled,evidence.get('available_funds') or {},settings,list(disclosures.values()),evidence['captured_at'])
+
     async def collect_analysis_input(record_id,scope,security,portfolio_state,assets):
         input_version=account_version(db)
         semaphore=asyncio.Semaphore(5)
@@ -839,7 +870,7 @@ def create_app(data_dir=None):
             async with semaphore:return await research_cache.get(name,code,market,lambda:asyncio.to_thread(collect_research,name,code,market))
         async def research_asset(asset):
             names=(('announcements','official_announcements','announcement_texts','announcement_pdfs','income','balance','cashflow','financial_trends',
-                    'valuation','valuation_history','industry_history','capital_flow','industry_capital_flow','forecasts','earnings_express','unlocks','dividends',
+                    'valuation','valuation_history','peer_valuation','industry_history','capital_flow','industry_capital_flow','forecasts','earnings_express','unlocks','dividends',
                     'holder_changes','meetings','news','research_reports','community') if asset['kind']=='stock'
                    else ('fund_profile','fund_rules','fund_holdings','fund_history','fund_allocation','linked_holdings','fof_holdings','fund_lookthrough'))
             values=await asyncio.gather(*(research_part(name,asset['code'],asset['market']) for name in names))
@@ -918,8 +949,10 @@ def create_app(data_dir=None):
                             for row in c.execute('SELECT id,triggered_at,name,code,price,threshold,direction,acknowledged_at '
                                                  'FROM alert_events WHERE date(triggered_at)=?',(day,))]
                     watch=[json.loads(r[0]) for r in c.execute("SELECT body FROM settings WHERE id LIKE 'watch:%'")]
+                    from thesis_tracking import recap_context
+                    tracked=recap_context(c,day)
                     previous=c.execute("SELECT result,input_json,id FROM analyses WHERE purpose='recap' AND status='completed' AND COALESCE(json_extract(input_json,'$.analysis_pipeline.status'),'completed')<>'partial' AND COALESCE(json_extract(input_json,'$.account_changed'),0)=0 AND substr(requested_at,1,10)=? ORDER BY requested_at DESC LIMIT 1",(calendar.previous(shanghai_now().date()),)).fetchone()
-                evidence['daily_recap']={'date':day,'trades':trades,'alert_events':events,'watch_items':watch,
+                evidence['daily_recap']={'date':day,'trades':trades,'alert_events':events,'watch_items':watch,'tracked_theses':tracked,
                     'previous_recap_excerpt':previous[0][:8000] if previous else None,
                     'previous_record_id':previous[2] if previous else None,
                     'previous_assessments':[dict(asset=s.get('asset'),assessment=s['assessment']) for s in json.loads(previous[1] or '{}').get('analysis_pipeline',{}).get('stages',[]) if s.get('assessment')] if previous else [],
@@ -928,6 +961,9 @@ def create_app(data_dir=None):
                     'previous_recap_scope':'上次模型判断仅供比较；观察事项须由当前证据核对，不推断条件已满足。'}
             evidence['operation_context']=action_features['context']()
             evidence['decision_framework']=action_features['framework'](evidence)
+            if 'portfolio_review' not in evidence:evidence['portfolio_review']=research_portfolio_review(evidence,scope)
+            from review_evidence import from_assets as review_facts
+            evidence['review_facts']=review_facts(evidence['assets'],evidence['captured_at'])
             if frozen is None and account_version(db)!=initial_version:raise ValueError('采集期间账户输入发生变化，请按最新账户重新分析')
             update_analysis(record_id,status='analyzing',input_json=json.dumps(evidence,ensure_ascii=False),error=None)
             system=('你是个人投资研究助手。请基于用户提供的持仓和行情证据分析，区分已知事实、推断与未知信息；'
@@ -1040,50 +1076,57 @@ def create_app(data_dir=None):
             if os.path.exists(path):os.unlink(path)
             raise
 
+    def check_restore_idle():
+        if any(not task.done() for task in analysis_tasks.values()):
+            raise ValueError('有正在运行的分析、操作方案或候选筛选，请先完成或取消再恢复')
+        if app.state.chat['busy']():
+            raise ValueError('有正在运行的对话，请先停止再恢复')
+
     @app.post('/api/backup/restore')
     async def restore_backup(request:Request):
-        if any(not task.done() for task in analysis_tasks.values()):raise ValueError('有正在运行的分析，请先完成或取消再恢复')
-        if hasattr(app.state,'chat') and app.state.chat['busy']():raise ValueError('有正在运行的对话，请先停止再恢复')
+        check_restore_idle()
         payload=await request.body()
         if not payload or len(payload)>128*1024*1024:
             raise ValueError('备份文件为空或超过 128 MB')
-        fd,path=tempfile.mkstemp(prefix='stock-assistant-restore-',suffix='.db',dir=runtime)
-        os.close(fd)
         try:
-            Path(path).write_bytes(payload)
-            upgrade_offline(Path(path))
-            with sqlite3.connect(path,factory=ClosingConnection) as source:
-                check=source.execute('PRAGMA integrity_check').fetchone()
-                if not check or check[0]!='ok':
-                    raise ValueError('备份文件无效或不属于本地股票助手')
-                validate_chat_storage(source)
-                # Reading an upload yields to other requests; check again at
-                # the replacement boundary before any live database mutation.
-                if any(not task.done() for task in analysis_tasks.values()):raise ValueError('有正在运行的分析，请先完成或取消再恢复')
-                if app.state.chat['busy']():raise ValueError('有正在运行的对话，请先停止再恢复')
-                backup_dir=runtime/'backups'
-                backup_dir.mkdir(exist_ok=True)
-                fallback=backup_dir/('before-restore-'+shanghai_now().strftime('%Y%m%d-%H%M%S-%f')+'.db')
-                with db() as current, sqlite3.connect(fallback,factory=ClosingConnection) as fallback_db:
-                    current.backup(fallback_db)
-                with db() as current:
-                    source.backup(current)
-                    current.execute("UPDATE analyses SET status='interrupted',finished_at=?,error='备份恢复后任务已中断，可手动重试' WHERE status IN ('queued','collecting','analyzing')",(shanghai_now().isoformat(),))
-                    current.execute("UPDATE chat_runs SET status='interrupted',finished_at=?,error='备份恢复后请求已中断' WHERE status IN ('queued','planning','executing','answering')",(shanghai_now().isoformat(),))
-                    current.execute("UPDATE chat_tool_calls SET status='interrupted',finished_at=? WHERE status IN ('queued','running')",(shanghai_now().isoformat(),))
-                    current.execute("UPDATE chat_confirmations SET status='invalidated',resolved_at=? WHERE status='pending'",(shanghai_now().isoformat(),))
-                    for identity,body in current.execute("SELECT id,body FROM settings WHERE id LIKE 'action-plan:%' OR id='screen-status'").fetchall():
+            with tempfile.TemporaryDirectory(prefix='stock-assistant-restore-',dir=runtime) as folder:
+                path=Path(folder)/'app.db'
+                path.write_bytes(payload)
+                upgrade_offline(path)
+                with sqlite3.connect(path,factory=ClosingConnection) as source:
+                    check=source.execute('PRAGMA integrity_check').fetchone()
+                    if not check or check[0]!='ok':
+                        raise ValueError('备份文件无效或不属于本地股票助手')
+                    validate_chat_storage(source)
+                    stamp=shanghai_now().isoformat()
+                    source.execute('BEGIN IMMEDIATE')
+                    source.execute("UPDATE analyses SET status='interrupted',finished_at=?,error='备份恢复后任务已中断，可手动重试' WHERE status IN ('queued','collecting','analyzing')",(stamp,))
+                    source.execute("UPDATE chat_runs SET status='interrupted',finished_at=?,error='备份恢复后请求已中断' WHERE status IN ('queued','planning','executing','answering')",(stamp,))
+                    source.execute("UPDATE chat_tool_calls SET status='interrupted',finished_at=? WHERE status IN ('queued','running')",(stamp,))
+                    source.execute("UPDATE chat_confirmations SET status='invalidated',resolved_at=? WHERE status='pending'",(stamp,))
+                    source.execute('DELETE FROM previews')
+                    source.execute('DELETE FROM trade_previews')
+                    source.execute("DELETE FROM settings WHERE id LIKE 'action-preview:%'")
+                    for identity,body in source.execute("SELECT id,body FROM settings WHERE id LIKE 'action-plan:%' OR id='screen-status'").fetchall():
                         record=json.loads(body)
+                        if not isinstance(record,dict):raise ValueError('备份中的操作方案或筛选记录格式无效')
                         if record.get('status') in ('queued','collecting','analyzing','verifying'):
                             record.update(status='interrupted',error='备份恢复后任务已中断，请在原功能页手动重试')
-                            current.execute('UPDATE settings SET body=? WHERE id=?',(json.dumps(record,ensure_ascii=False),identity))
-            research_cache.reset()
-            await app.state.chat['reset_followups']()
-            return dict(ok=True,message='恢复完成；恢复前数据已保存在 runtime/backups')
-        except sqlite3.DatabaseError:
+                            source.execute('UPDATE settings SET body=? WHERE id=?',(json.dumps(record,ensure_ascii=False),identity))
+                    source.commit()
+                    check_restore_idle()
+                    backup_dir=runtime/'backups'
+                    backup_dir.mkdir(exist_ok=True)
+                    fallback=backup_dir/('before-restore-'+shanghai_now().strftime('%Y%m%d-%H%M%S-%f')+'.db')
+                    with db() as current, sqlite3.connect(fallback,factory=ClosingConnection) as fallback_db:
+                        current.backup(fallback_db)
+                    with db() as current:
+                        source.backup(current)
+        except (sqlite3.DatabaseError, json.JSONDecodeError):
             raise ValueError('备份文件无法读取，当前数据未更改')
-        finally:
-            if os.path.exists(path):os.unlink(path)
+        research_cache.reset()
+        await app.state.chat['reset_followups']()
+        return dict(ok=True,message='恢复完成；恢复前数据已保存在 runtime/backups')
 
     @app.get('/api/alerts')
     def get_alerts():
@@ -1355,8 +1398,10 @@ def create_app(data_dir=None):
         return dict(snapshot=json.loads(row[2]),operation=operation,record=dict(event,record_id=record_id) if event else None,deleted_id=record_id if operation=='delete' else None)
     from workbench import install as install_workbench
     workbench_features=install_workbench(app,db,lambda:analysis_assets()[1],read_model)
+    from thesis_tracking import install as install_thesis_tracking
+    install_thesis_tracking(app,db,shanghai_now,read_analysis_assets)
     from dashboard import install as install_dashboard
-    cached_quote=install_dashboard(app,db,analysis_assets,lambda *args:stock_quote(*args),lambda *args:fund_quote(*args),shanghai_now,calendar)
+    cached_quote=install_dashboard(app,db,read_analysis_assets,lambda *args:stock_quote(*args),lambda *args:fund_quote(*args),shanghai_now,calendar)
     app.state.chat_quote=cached_quote
     from action_plans import install as install_action_plans
     action_features=install_action_plans(app,db,analysis_assets,cached_quote,shanghai_now,calendar,read_model,

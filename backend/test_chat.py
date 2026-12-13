@@ -118,10 +118,22 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(after[0]['strategy'],'swing')
         self.assertEqual(after[1]['strategy'],'pending')
         r=await self.done(await self.send(s,'再修改一次','second-change'))
-        with closing(sqlite3.connect(self.root/'app.db')) as c:
-            with c:c.execute("INSERT INTO settings VALUES ('synthetic-account-change','changed')")
+        strategy=(await self.client.get('/api/holding-strategies')).json()
+        strategy[0]['note']='已手动修改'
+        await self.post('/api/holding-strategies',dict(plans=strategy))
         result=await self.post('/api/chat/sessions/'+s['id']+'/confirmations/'+r['confirmations'][0]['token'],dict(accept=True))
         self.assertEqual(result['status'],'invalidated')
+
+    async def test_dashboard_refresh_does_not_invalidate_strategy_confirmation(self):
+        session=await self.new('security',security_key='SZ|stock|000001')
+        self.next_calls=[dict(tool='strategy',arguments=dict(strategy='swing'))]
+        run=await self.done(await self.send(session))
+        card=run['confirmations'][0]
+        self.assertEqual(card['new_value']['strategy'],'swing')
+        self.assertNotIn('arguments',card['new_value'])
+        self.assertEqual((await self.client.get('/api/dashboard?force=true')).status_code,200)
+        result=await self.post('/api/chat/sessions/'+session['id']+'/confirmations/'+card['token'],dict(accept=True))
+        self.assertEqual(result['status'],'applied')
 
     async def test_failed_write_rolls_back_and_expires_card(self):
         s=await self.new('security',security_key='SZ|stock|000001')

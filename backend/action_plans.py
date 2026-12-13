@@ -26,6 +26,8 @@ from plan_review import review as review_plan, presentation as plan_presentation
 from execution_prices import checked as checked_prices
 from exit_decisions import VERSION as EXIT_DECISION_VERSION, ExitDecisionError, recovery_context
 from investment_reasoning import quality_issues
+from portfolio_review import build as portfolio_review, for_security
+from review_evidence import from_assets as review_facts
 
 EVIDENCE_POLICY_VERSION='2026-12-02-capital-flow-context'
 logger=logging.getLogger(__name__)
@@ -42,11 +44,16 @@ def failure_details(error,phase):
 
 def install(app, db, assets, quote, clock, calendar, read_model, request_model, collect_input, research_loader, history_loader, shared_tasks, strategy_loader, assessment_loader, execution_price_loader=None):
     tasks = {}; screening_task = None; generation_lock = None; screen_lock = None
-    def read(identity, default=None):
-        with db() as c: row = c.execute('SELECT body FROM settings WHERE id=?', (identity,)).fetchone()
+    def read(identity, default=None, *, connection=None):
+        if connection is None:
+            with db() as c:return read(identity,default,connection=c)
+        row=connection.execute('SELECT body FROM settings WHERE id=?',(identity,)).fetchone()
         return json.loads(row[0]) if row else copy.deepcopy(default)
-    def write(identity, value):
-        with db() as c: c.execute('INSERT OR REPLACE INTO settings VALUES (?,?)', (identity, json.dumps(value, ensure_ascii=False)))
+    def write(identity, value, *, connection=None):
+        if connection is None:
+            with db() as c:write(identity,value,connection=c)
+        else:
+            connection.execute('INSERT OR REPLACE INTO settings VALUES (?,?)',(identity,json.dumps(value,ensure_ascii=False)))
     def records(prefix, limit=50):
         with db() as c: rows = c.execute('SELECT body FROM settings WHERE id LIKE ? ORDER BY id DESC LIMIT ?', (prefix+'%', limit)).fetchall()
         return [json.loads(r[0]) for r in rows]
@@ -139,8 +146,8 @@ def install(app, db, assets, quote, clock, calendar, read_model, request_model, 
         if versions()!=before:
             raise ValueError('持仓、资金或设置已变化，请刷新后重试')
         return dict(versions=before, assets=result, cash=cash_status(), captured_at=clock().isoformat())
-    def saved_plan(identity):
-        p=read('action-plan:'+identity)
+    def saved_plan(identity, *, connection=None):
+        p=read('action-plan:'+identity,connection=connection)
         if not p: raise ValueError('方案不存在')
         return p
     def model_version():
@@ -155,9 +162,6 @@ def install(app, db, assets, quote, clock, calendar, read_model, request_model, 
             return {**result,'note':'冻结资料已跨日或超过2小时，请重新生成。'}
         if cp['snapshot']['versions']!=(current if current is not None else versions()):return {**result,'note':'持仓、资金或设置已变化，请重新生成。'}
         if cp['model_version']!=model_version():return {**result,'note':'模型配置已变化，请重新生成。'}
-        active=read('selected-action-plan',{})
-        if any(f.get('state')=='submitted' for f in read('action-feedback:'+active.get('id',''),{}).values()):
-            return {**result,'note':'有已下单待记账项目，请先核对成交或取消委托。'}
         stages=cp.get('stages',[])
         result['failed']=any(s.get('status')!='completed' for s in stages)
         result['summary']=any(s.get('status')=='completed' for s in stages) and len(cp['snapshot']['assets'])>1
@@ -208,6 +212,7 @@ def install(app, db, assets, quote, clock, calendar, read_model, request_model, 
     def decorated(p,current=None,tx=None):
         p=copy.deepcopy(p);current=current if current is not None else versions();feedback=read('action-feedback:'+p['id'], {})
         p['validity'],p['validity_note']=validity(p,current)
+        inputs_valid=p['validity']=='valid'
         p['execution_refresh']=refresh_eligibility(p,current,feedback)
         p['resume']=checkpoint_options(p,current)
         p['input_changed']=p['validity']!='valid'
@@ -247,7 +252,8 @@ def install(app, db, assets, quote, clock, calendar, read_model, request_model, 
                     p['validity']='review';p['validity_note']='原方案报价需刷新校验，请先预演或重新生成';break
         tx=tx if tx is not None else {t['record_id']:t for t in transactions()}
         active=read('selected-action-plan',{})
-        chosen={r['key']:r for r in p.get('selected_calculation',{}).get('items',[])}
+        selected_calculation=active.get('calculation',{}) if active.get('id')==p['id'] else p.get('selected_calculation',{})
+        chosen={r['key']:r for r in selected_calculation.get('items',[])}
         for row in p.get('execution_calculation',p.get('calculation',{})).get('items',[]):
             f=feedback.get(row['key'], {}); linked=[]; quantity=Decimal(0)
             for link in f.get('links',[]):
@@ -258,7 +264,16 @@ def install(app, db, assets, quote, clock, calendar, read_model, request_model, 
             row['feedback']=dict(state=f.get('state','selected' if active.get('id')==p['id'] and row['key'] in active.get('selected',[]) else 'unselected'),links=linked,filled_quantity=str(quantity))
             expected=chosen.get(row['key'],row)['quantity']
             if quantity: row['feedback']['state']='completed' if quantity>=dec(expected) else 'partial'
+            row['feedback']['can_submit']=inputs_valid and row['feedback']['state'] not in ('submitted','partial','completed') and submission_allowed(p,active,row['key'])
         return p
+    def submission_allowed(p,active,security_key):
+        if active.get('id')!=p['id'] or not p.get('execution_check') or active.get('execution_check')!=p['execution_check']:
+            return False
+        row=next((r for r in active.get('calculation',{}).get('items',[]) if r['key']==security_key),None)
+        if security_key not in active.get('selected',[]) or not row or dec(row['quantity'])<=0 or row['status'] not in ('ready','conditional'):
+            return False
+        asset=next((a for a in p.get('execution_snapshot',{}).get('assets',[]) if key(a)==security_key),None)
+        return bool(asset and quote_valid(asset,asset.get('quote') or {})[0])
     def execution_notices(calc,snap):
         notices=[];weekly=calc.get('fund_weekly')
         if any(r.get('target_check',{}).get('met') is False for r in calc['items']):notices.append('部分减持后的情景仓位仍未达到目标上限，请查看逐只目标核对。')
@@ -354,8 +369,17 @@ def install(app, db, assets, quote, clock, calendar, read_model, request_model, 
             caps={r['key']:r['quantity'] for r in p['calculation']['items']})
         execution_details(calc,snap,original,weekly)
         calc.update(research_review_required=eligibility['requires_research'],research_review_note=eligibility['note'])
-        p.update(execution_snapshot=snap,execution_calculation=calc,execution_calculated_at=snap['captured_at'],execution_check=secrets.token_hex(12))
-        write('action-plan:'+p['id'],p)
+        with db() as c:
+            if not c.in_transaction:c.execute('BEGIN IMMEDIATE')
+            latest=saved_plan(p['id'],connection=c)
+            if p.get('execution_check')!=latest.get('execution_check'):
+                raise ValueError('执行条件已在别处刷新，请重新核对')
+            if versions()!=current:raise ValueError('刷新期间持仓或设置发生变化，请重新生成')
+            if any(e.get('state')=='submitted' for e in read('action-feedback:'+p['id'],{},connection=c).values()):
+                raise ValueError('此方案有下单待记账项目，请先核对成交或取消委托')
+            latest.update(execution_snapshot=snap,execution_calculation=calc,execution_calculated_at=snap['captured_at'],execution_check=secrets.token_hex(12))
+            write('action-plan:'+p['id'],latest,connection=c)
+        p.update(latest)
         return snap,proposals
     def current_evidence(snap):
         current={key(a):(a['quantity'],a.get('total_cost')) for a in snap['assets']}
@@ -369,8 +393,11 @@ def install(app, db, assets, quote, clock, calendar, read_model, request_model, 
                     if abs(dec(a['price'])/dec(oldprice,Decimal('.0000001'))-1)>=Decimal('.03'):return False
                 except ValueError:return False
             return True
+        def has_peer_research(e):
+            return all(a['kind']!='stock' or 'peer_valuation' in a.get('research',{})
+                       for a in e.get('assets',[]) if key(a) in current)
         for old in records('action-research:',10):
-            if datetime.fromisoformat(old['at']).date()==clock().date() and (clock()-datetime.fromisoformat(old['at'])).total_seconds()<=120 and old.get('ledger')==snap['versions']['ledger'] and prices_match(old['evidence']):
+            if datetime.fromisoformat(old['at']).date()==clock().date() and (clock()-datetime.fromisoformat(old['at'])).total_seconds()<=120 and old.get('ledger')==snap['versions']['ledger'] and has_peer_research(old['evidence']) and prices_match(old['evidence']):
                 return old['evidence']
         with db() as c:
             rows=c.execute("SELECT input_json,model,base_url FROM analyses WHERE status='completed' ORDER BY requested_at DESC LIMIT 20").fetchall()
@@ -382,9 +409,9 @@ def install(app, db, assets, quote, clock, calendar, read_model, request_model, 
             if not e.get('captured_at') or (clock()-datetime.fromisoformat(e['captured_at'])).total_seconds()>7200: continue
             if e['captured_at'][:10]!=clock().date().isoformat():continue
             old={key(a):(a['quantity'],a.get('total_cost')) for a in e.get('assets',[])}
-            if all(old.get(k)==v for k,v in current.items()) and prices_match(e): return e
+            if all(old.get(k)==v for k,v in current.items()) and has_peer_research(e) and prices_match(e): return e
         return None
-    def model_payload(snap,evidence,only=None):
+    def model_payload(snap,evidence,frame,boundary,only=None):
         all_ids={}; output=[]
         by={key(a):a for a in evidence.get('assets',[])}
         for a in snap['assets']:
@@ -407,12 +434,26 @@ def install(app, db, assets, quote, clock, calendar, read_model, request_model, 
                     data['daily_history']['evidence_id']=k+':daily_history';ids.add(k+':daily_history')
             data['allowed_evidence_ids']=sorted(ids)
             all_ids[k]=ids; output.append(data)
-        if only is not None:output=[a for a in output if a['key']==only]
+        prior=evidence.get('daily_basis')
+        market_context=evidence.get('market_context')
+        recurring_scope=recurring_context(recurring(),clock().date(),fund_executed())
+        if only is not None:
+            output=[a for a in output if a['key']==only]
+            if prior:
+                prior={**prior,'report':None,'assets':[a for a in prior.get('assets',[]) if a['key']==only]}
+            if market_context:
+                market_context={k:v for k,v in market_context.items() if k!='fund_comparisons'}
+            recurring_scope={**recurring_scope,
+                'fund_keys':[k for k in recurring_scope['fund_keys'] if k==only],
+                'execution':{**recurring_scope['execution'],'items':[
+                    row for row in recurring_scope['execution']['items'] if row['key']==only]}}
+            if recurring_scope['scope']=='selected_funds':
+                recurring_scope['security_in_scope']=only in recurring_scope['fund_keys']
         return model_evidence(dict(assets=output, captured_at=snap['captured_at'], research_captured_at=evidence.get('captured_at'),
-            decision_framework=decision_framework(snap['assets'],evidence,snap['cash'].get('amount'),prefs(),snap['captured_at']),
-            preferences=prefs(), available_funds=snap['cash'], full_portfolio=True,
-            fund_recurring=recurring_context(recurring(),clock().date(),fund_executed()),
-            prior_basis=evidence.get('daily_basis'), market_context=evidence.get('market_context'),
+            decision_framework=frame,portfolio_review=boundary,
+            preferences=prefs(), available_funds=snap['cash'], full_portfolio=only is None,
+            fund_recurring=recurring_scope,
+            prior_basis=prior, market_context=market_context,
             reference_total=money(sum((dec(a['market_value']) for a in snap['assets'] if a.get('market_value') is not None), Decimal(0))+dec(snap['cash'].get('amount') or 0)),
             incomplete_valuation=any(a.get('market_value') is None for a in snap['assets']))),all_ids
     async def prepare_affected(identity,cp):
@@ -473,7 +514,10 @@ def install(app, db, assets, quote, clock, calendar, read_model, request_model, 
                 old=next((x for x in evidence.get('assets',[]) if key(x)==key(a)),{})
                 a['industry']=a.get('industry') or old.get('research',{}).get('valuation_history',{}).get('industry')
                 if a['kind']=='fund':a['subscription_rules']=rule_snapshot(old.get('research',{}).get('fund_rules',{}))
-            payload,ids=model_payload(snap,evidence)
+            settings=prefs()
+            frame=decision_framework(snap['assets'],evidence,snap['cash']['amount'],settings,snap['captured_at'])
+            boundary=portfolio_review(snap['assets'],snap['cash'],settings,frame['funds'],snap['captured_at'])
+            payload,ids=model_payload(snap,evidence,frame,boundary)
             fund_plan=recurring()
             recurring_enabled=fund_plan['enabled'] and any(a['kind']=='fund' for a in snap['assets'])
             cp=copy.deepcopy(checkpoint) if checkpoint else dict(snapshot=snap,evidence=evidence,model_version=digest(config),stages=[dict(key=key(a),status='pending') for a in snap['assets']])
@@ -513,9 +557,11 @@ def install(app, db, assets, quote, clock, calendar, read_model, request_model, 
                 write('action-checkpoint:'+identity,cp);write('action-plan:'+identity,p)
             async def asset_proposal(a,data):
                 k=key(a)
+                constraint=for_security(boundary,k)
                 raw_fact=next((x for x in evidence.get('assets',[]) if key(x)==k),{})
                 fact_version=digest(stable([raw_fact.get('research'),raw_fact.get('daily_history'),a['quantity'],a.get('total_cost'),
-                    snap['versions']['cash'],snap['versions']['fund_execution'],prefs(),fund_plan,a['strategy_basis'],POLICY_VERSION,EXIT_DECISION_VERSION,EVIDENCE_POLICY_VERSION,config['model'],config['base_url']]))
+                    snap['versions']['cash'],snap['versions']['fund_execution'],prefs(),fund_plan,a['strategy_basis'],
+                    constraint['portfolio_flags'],(constraint['priority'] or {}).get('reasons'),POLICY_VERSION,EXIT_DECISION_VERSION,EVIDENCE_POLICY_VERSION,config['model'],config['base_url']]))
                 archive=read('operation-research:'+k)
                 if not checkpoint and archive and archive.get('facts')==fact_version and datetime.fromisoformat(archive['at']).date()==clock().date() and (clock()-datetime.fromisoformat(archive['at'])).total_seconds()<7200:
                     old=archive['proposal'];price=a.get('price')
@@ -526,15 +572,14 @@ def install(app, db, assets, quote, clock, calendar, read_model, request_model, 
                                 return dict(key=k,status='completed',proposal=old,fund_weekly=archive.get('fund_weekly'),reused=True,research_at=archive['at'],research_price=archive['price'],research_quote_at=archive.get('quote_at',archive['at']))
                 async with calls:
                     try:
-                        frame=payload['decision_framework']
-                        focused=model_payload(snap,evidence,only=k)[0]
+                        focused=model_payload(snap,evidence,frame,constraint,only=k)[0]
                         single={**focused,'decision_framework':{**frame,
                             'stocks':[r for r in frame['stocks'] if r['key']==k],
                             'funds':[r for r in frame['funds'] if r['key']==k]}}
                         single['replacement_options']=[dict(key=key(x),name=x.get('name',x['code'])) for x in snap['assets']
                             if x.get('candidate') and x.get('screen_eligible') and x['kind']=='stock' and key(x)!=k]
                         single_recurring=recurring_enabled and a['kind']=='fund'
-                        parsed,actual=await validated_model([dict(role='system',content=system),dict(role='user',content=proposal_instruction()+(recurring_instruction() if single_recurring else '')+'\n仅研究此证券，组合风险设置只作约束背景。\n'+json.dumps(single,ensure_ascii=False))],[a],{k:ids[k]},single_recurring,k)
+                        parsed,actual=await validated_model([dict(role='system',content=system),dict(role='user',content=proposal_instruction()+(recurring_instruction() if single_recurring else '')+'\n先核对组合边界和本项复查原因，再用本证券资料判断。仓位上限只用于约束，配置目标须单独给出依据。\n'+json.dumps(single,ensure_ascii=False))],[a],{k:ids[k]},single_recurring,k)
                         proposal=parsed['suggestions'][0]
                         quote_at=(a.get('quote') or {}).get('source_time') or snap['captured_at']
                         write('operation-research:'+k,dict(at=clock().isoformat(),facts=fact_version,price=a.get('price'),quote_at=quote_at,proposal=proposal,fund_weekly=parsed.get('fund_weekly')))
@@ -560,7 +605,9 @@ def install(app, db, assets, quote, clock, calendar, read_model, request_model, 
                 if checkpoint and (old['status']=='completed' or (mode=='affected' and old['status']=='failed')):
                     stage={**old,'resumed':True};save_stage(stage);return stage
                 return await persisted(a,d)
-            jobs=[asyncio.create_task(run_stage(a,d)) for a,d in zip(snap['assets'],payload['assets'])]
+            order={row['key']:i for i,row in enumerate(boundary['priorities'])}
+            ordered=sorted(zip(snap['assets'],payload['assets']),key=lambda pair:order.get(key(pair[0]),len(order)))
+            jobs=[asyncio.create_task(run_stage(a,d)) for a,d in ordered]
             try:stages=await asyncio.gather(*jobs)
             finally:
                 for job in jobs:
@@ -589,7 +636,7 @@ def install(app, db, assets, quote, clock, calendar, read_model, request_model, 
                 if recurring_enabled:parsed['fund_weekly']=stages[0]['fund_weekly']
             else:
                 phase='portfolio';p['generation_phase']=phase;write('action-plan:'+identity,p)
-                compact_payload={k:v for k,v in payload.items() if k in ('captured_at','research_captured_at','decision_framework','preferences','available_funds','full_portfolio','fund_recurring','reference_total','incomplete_valuation')}
+                compact_payload={k:v for k,v in payload.items() if k in ('captured_at','research_captured_at','decision_framework','portfolio_review','preferences','available_funds','full_portfolio','fund_recurring','reference_total','incomplete_valuation')}
                 compact_payload['assets']=[{k:v for k,v in a.items() if k in ('key','market','kind','code','name','quantity','market_value','price','industry','candidate','strategy_basis','holding_strategy','fund_allocation')} for a in payload['assets']]
                 compact_payload['security_proposals']=proposals
                 compact_payload['security_research_times']={s['key']:s.get('research_at') for s in stages}
@@ -598,7 +645,7 @@ def install(app, db, assets, quote, clock, calendar, read_model, request_model, 
                 compact_payload['unavailable_security_keys']=[s['key'] for s in stages if s['status']!='completed']
                 compact_payload['unavailable_fund_keys']=[key(a) for a in snap['assets'] if a['kind']=='fund' and key(a) in compact_payload['unavailable_security_keys']]
                 compact_payload['previous_weekly_plan']=previous_context(records('action-plan:',50),identity,payload['fund_recurring']['week']) if recurring_enabled else None
-                messages=[dict(role='system',content=system),dict(role='user',content=portfolio_instruction(recurring_enabled,len(snap['assets']))+(portfolio_fund_instruction() if recurring_enabled else '')+'\n'+json.dumps(compact_payload,ensure_ascii=False))]
+                messages=[dict(role='system',content=system),dict(role='user',content=portfolio_instruction(recurring_enabled,len(snap['assets']))+(portfolio_fund_instruction() if recurring_enabled else '')+'\n先解释资金、集中度和已知敞口对组合安排的影响，再说明逐证券复查顺序。仓位上限与配置目标含义不同；基金披露情景和未知穿透分开说明。\n'+json.dumps(compact_payload,ensure_ascii=False))]
                 for attempt in range(2):
                     text,actual=await model_request(messages,'portfolio')
                     try:
@@ -631,6 +678,7 @@ def install(app, db, assets, quote, clock, calendar, read_model, request_model, 
                 weekly['changes']=weekly_changes(previous_context(records('action-plan:',50),identity,weekly['week']),weekly,snap['versions'],parsed['fund_weekly'].get('change_reason',''),evidence.get('captured_at'))
             framework=decision_framework(snap['assets'],evidence,snap['cash'].get('amount'),prefs(),snap['captured_at'])
             framework['review']=review_allocation(framework,weekly)
+            calc['portfolio_review']=portfolio_review(snap['assets'],snap['cash'],prefs(),framework['funds'],snap['captured_at'])
             calc['decision_framework']=framework
             notices=[a['name']+'：组合汇总漏项，已保留单证券研究；未分配金额。' for a in snap['assets'] if any(s['key']==key(a) and s.get('summary_omitted') for s in parsed['suggestions'])]
             notices.extend(s['key']+'：单证券研究未完成，暂不形成操作建议。' for s in stages if s['status']!='completed')
@@ -649,7 +697,8 @@ def install(app, db, assets, quote, clock, calendar, read_model, request_model, 
                 result_status='needs_review' if notices or reasoning_issues else 'complete',notices=notices,research_notices=research_notices,
                 reasoning_issues=reasoning_issues,
                 snapshot=snap,research_snapshot=original,calculation=calc,actual_model=actual,evidence_ids={k:sorted(v) for k,v in ids.items()},
-                research_captured_at=evidence.get('captured_at'),model=config['model'],stages=stages)
+                research_captured_at=evidence.get('captured_at'),model=config['model'],stages=stages,
+                review_facts=review_facts(evidence.get('assets',[]),evidence.get('captured_at')))
             write('action-plan:'+identity,p)
         except asyncio.CancelledError:
             p.update(status='cancelled');write('action-plan:'+identity,p);raise
@@ -787,9 +836,6 @@ def install(app, db, assets, quote, clock, calendar, read_model, request_model, 
             if running:return decorated(running)
             cash=cash_status()
             if not cash['confirmed']:raise ValueError(cash['confirmation_note'])
-            active=read('selected-action-plan',{})
-            if active and any(f.get('state')=='submitted' for f in read('action-feedback:'+active.get('id',''),{}).values()):
-                raise ValueError('已选方案有下单待记账项目，请先录入成交或确认取消，再生成新方案')
             extra=[]
             candidate_keys=body.get('candidates',[])
             if not isinstance(candidate_keys,list) or len(candidate_keys)>3:raise ValueError('最多选择3只候选')
@@ -800,7 +846,12 @@ def install(app, db, assets, quote, clock, calendar, read_model, request_model, 
                 extra.append(a)
             marker=digest([versions(),candidate_keys,(read_model() or {}).get('base_url'),(read_model() or {}).get('model')])
             if not body.get('force'):
+                active=read('selected-action-plan',{}) or {}
+                active_id=active.get('id')
+                pending_id=active_id if active_id and any(
+                    feedback.get('state')=='submitted' for feedback in read('action-feedback:'+active_id,{}).values()) else None
                 old=next((p for p in records('action-plan:') if p.get('marker')==marker and p.get('status')=='completed'
+                    and p['id']!=pending_id
                     and (clock()-datetime.fromisoformat(p['created_at'])).total_seconds()<120),None)
                 if old:return decorated(old)
             if extra:reserve_candidate_budget(extra)
@@ -874,45 +925,54 @@ def install(app, db, assets, quote, clock, calendar, read_model, request_model, 
         return decorated(p)
     @app.post('/api/action-plans/{identity}/select')
     async def select(identity:str,request:Request):
-        body=await request.json();candidate=read('action-preview:'+str(body.get('token','')))
-        if any(f.get('state')=='submitted' for f in read('action-feedback:'+identity,{}).values()):
-            raise ValueError('此方案有下单待记账项目，请先核对成交或取消委托')
-        if not candidate or candidate['id']!=identity or candidate['versions']!=versions() or (clock()-datetime.fromisoformat(candidate['created_at'])).total_seconds()>60:
-            raise ValueError('预演已变化或超过60秒，请重新预演')
-        if saved_plan(identity).get('execution_check')!=candidate.get('execution_check') or any(not quote_valid(a,a.get('quote') or {})[0] for a in candidate.get('snapshot',{}).get('assets',[])):
-            raise ValueError('执行条件或报价已变化，请重新预演')
-        if not any(dec(r['quantity'])>0 for r in candidate['calculation']['items']):raise ValueError('预演中没有可选择的数量方案')
-        active=read('selected-action-plan',{})
-        if active and active.get('id')!=identity:
-            f=read('action-feedback:'+active.get('id',''),{})
-            if any(v.get('state')=='submitted' for v in f.values()):raise ValueError('旧方案有已下单待记账项目，请先核对或取消')
-        p=saved_plan(identity);p['selected_calculation']=candidate['calculation'];write('action-plan:'+identity,p)
-        write('selected-action-plan',candidate);return dict(ok=True)
+        body=await request.json()
+        with db() as c:
+            c.execute('BEGIN IMMEDIATE')
+            candidate=read('action-preview:'+str(body.get('token','')),connection=c)
+            if any(f.get('state')=='submitted' for f in read('action-feedback:'+identity,{},connection=c).values()):
+                raise ValueError('此方案有下单待记账项目，请先核对成交或取消委托')
+            if not candidate or candidate['id']!=identity or candidate['versions']!=versions() or (clock()-datetime.fromisoformat(candidate['created_at'])).total_seconds()>60:
+                raise ValueError('预演已变化或超过60秒，请重新预演')
+            p=saved_plan(identity,connection=c)
+            if p.get('execution_check')!=candidate.get('execution_check') or any(not quote_valid(a,a.get('quote') or {})[0] for a in candidate.get('snapshot',{}).get('assets',[])):
+                raise ValueError('执行条件或报价已变化，请重新预演')
+            if not any(dec(r['quantity'])>0 for r in candidate['calculation']['items']):raise ValueError('预演中没有可选择的数量方案')
+            active=read('selected-action-plan',{},connection=c)
+            if active and active.get('id')!=identity:
+                f=read('action-feedback:'+active['id'],{},connection=c)
+                if any(v.get('state')=='submitted' for v in f.values()):raise ValueError('旧方案有已下单待记账项目，请先核对或取消')
+            p['selected_calculation']=candidate['calculation']
+            write('action-plan:'+identity,p,connection=c)
+            write('selected-action-plan',candidate,connection=c)
+        return dict(ok=True)
     @app.post('/api/action-plans/{identity}/feedback')
     async def feedback(identity:str,request:Request):
-        p=saved_plan(identity);body=await request.json();k=body.get('key')
-        row=next((r for r in p.get('calculation',{}).get('items',[]) if r['key']==k),None)
-        if not row:raise ValueError('建议不存在')
-        state=body.get('state','unselected')
-        if state not in ('unselected','selected','submitted','ignored'):raise ValueError('反馈状态无效')
-        if state=='submitted':
-            active=read('selected-action-plan',{})
-            if active.get('id')!=identity or k not in active.get('selected',[]) or validity(p)[0]!='valid':
-                raise ValueError('请先预演并选定此建议，再标记下单待记账')
-        f=read('action-feedback:'+identity,{});entry=f.get(k,dict(links=[]))
-        if body.get('unlink_record_id'):
-            removed=[l for l in entry.get('links',[]) if l['record_id']==body['unlink_record_id']]
-            entry['links']=[l for l in entry.get('links',[]) if l['record_id']!=body['unlink_record_id']]
-            entry.setdefault('unlinked_history',[]).extend([{**l,'unlinked_at':clock().isoformat()} for l in removed])
-        if body.get('record_id'):
-            t=next((t for t in transactions() if t['record_id']==body['record_id']),None)
-            side='buy' if row['action'] in ('buy','add') else 'sell'
-            if not t or key(t)!=k or t['action']!=side or t['date']<p['created_at'][:10]:raise ValueError('成交与建议证券、方向或日期不匹配')
-            for old in records('action-feedback:',2000):
-                if any(link['record_id']==t['record_id'] for e in old.values() for link in e.get('links',[])):
-                    raise ValueError('这笔成交已经关联过建议')
-            entry.setdefault('links',[]).append(dict(record_id=t['record_id'],quantity=t['quantity'],transaction_hash=digest(t)))
-        entry.update(state=state,updated_at=clock().isoformat());f[k]=entry;write('action-feedback:'+identity,f)
+        body=await request.json();k=body.get('key')
+        with db() as c:
+            if not c.in_transaction:c.execute('BEGIN IMMEDIATE')
+            p=saved_plan(identity,connection=c)
+            row=next((r for r in p.get('calculation',{}).get('items',[]) if r['key']==k),None)
+            if not row:raise ValueError('建议不存在')
+            state=body.get('state','unselected')
+            if state not in ('unselected','selected','submitted','ignored'):raise ValueError('反馈状态无效')
+            if state=='submitted':
+                active=read('selected-action-plan',{},connection=c)
+                if validity(p)[0]!='valid' or not submission_allowed(p,active,k):
+                    raise ValueError('当前建议或执行条件已变化，请重新预演并选定后再标记下单待记账')
+            f=read('action-feedback:'+identity,{},connection=c);entry=f.get(k,dict(links=[]))
+            if body.get('unlink_record_id'):
+                removed=[l for l in entry.get('links',[]) if l['record_id']==body['unlink_record_id']]
+                entry['links']=[l for l in entry.get('links',[]) if l['record_id']!=body['unlink_record_id']]
+                entry.setdefault('unlinked_history',[]).extend([{**l,'unlinked_at':clock().isoformat()} for l in removed])
+            if body.get('record_id'):
+                t=next((t for t in transactions() if t['record_id']==body['record_id']),None)
+                side='buy' if row['action'] in ('buy','add') else 'sell'
+                if not t or key(t)!=k or t['action']!=side or t['date']<p['created_at'][:10]:raise ValueError('成交与建议证券、方向或日期不匹配')
+                for old in records('action-feedback:',2000):
+                    if any(link['record_id']==t['record_id'] for e in old.values() for link in e.get('links',[])):
+                        raise ValueError('这笔成交已经关联过建议')
+                entry.setdefault('links',[]).append(dict(record_id=t['record_id'],quantity=t['quantity'],transaction_hash=digest(t)))
+            entry.update(state=state,updated_at=clock().isoformat());f[k]=entry;write('action-feedback:'+identity,f,connection=c)
         return decorated(p)
     @app.post('/api/action-plans/{identity}/reminder')
     async def reminder(identity:str,request:Request):

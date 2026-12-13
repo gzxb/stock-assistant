@@ -1,7 +1,7 @@
 {
   "name": "local-stock-assistant-ui",
   "private": true,
-  "version": "1.2.0-dev.0",
+  "version": "1.2.1",
   "type": "module",
   "dependencies": {
     "react": "^19.0.0",

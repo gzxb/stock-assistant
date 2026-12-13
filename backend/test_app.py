@@ -2,7 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from fastapi.testclient import TestClient
-from app import create_app, protect
+from app import ClosingConnection, create_app, protect
 
 class AppTests(unittest.TestCase):
     def setUp(self):
@@ -28,7 +28,7 @@ class AppTests(unittest.TestCase):
         self.assertEqual(self.post('portfolio/confirm',{'token':b['token']}).status_code,400)
     def test_retired_alert_can_be_disabled(self):
         import sqlite3
-        with sqlite3.connect(Path(self.temp.name)/'app.db') as c:
+        with sqlite3.connect(Path(self.temp.name)/'app.db',factory=ClosingConnection) as c:
             c.execute('INSERT INTO alert_rules VALUES (?,?,?,?,?,?,?,?,?)',('retired','SZ','stock','000001','已清仓证券','above','11',1,0))
         current=self.client.get('/api/alerts').json()
         self.assertTrue(any(a['code']=='000001' for a in current['securities']))
@@ -72,7 +72,7 @@ class AppTests(unittest.TestCase):
         event=dict(id='broker-reference',date='2026-10-31',action='buy',market='SZ',kind='stock',code='000001',amount='10',quantity='1',fee='0')
         preview=self.post('transactions/preview',event).json()
         self.post('transactions/confirm',{'token':preview['token']})
-        with sqlite3.connect(Path(self.temp.name)/'app.db') as c:
+        with sqlite3.connect(Path(self.temp.name)/'app.db',factory=ClosingConnection) as c:
             self.assertNotIn('id',json.loads(c.execute('SELECT body FROM transactions').fetchone()[0]))
     def test_secret_roundtrip_and_not_returned(self):
         secret='test-only-not-a-real-secret'
@@ -105,7 +105,7 @@ class AppTests(unittest.TestCase):
         import sqlite3,json
         absent=self.client.get('/api/funds-estimate').json()
         self.assertEqual(absent['confirmation_status'],'missing')
-        with sqlite3.connect(Path(self.temp.name)/'app.db') as c:
+        with sqlite3.connect(Path(self.temp.name)/'app.db',factory=ClosingConnection) as c:
             c.execute("INSERT OR REPLACE INTO settings VALUES ('funds_estimate',?)",(json.dumps(dict(amount='50000',updated_at='2026-11-02T13:35:02+08:00',transaction_version=None)),))
         unconfirmed=self.client.get('/api/funds-estimate').json()
         self.assertEqual(unconfirmed['confirmation_status'],'unconfirmed')
@@ -141,7 +141,7 @@ class AppTests(unittest.TestCase):
         self.assertEqual(self.post('fund-positions',{'positions':[fund,fund]}).status_code,400)
         self.assertEqual(self.post('fund-positions',{'positions':[dict(fund,units='0')]}).status_code,400)
         import sqlite3,json
-        with sqlite3.connect(Path(self.temp.name)/'app.db') as c:
+        with sqlite3.connect(Path(self.temp.name)/'app.db',factory=ClosingConnection) as c:
             persisted=json.loads(c.execute('SELECT body FROM fund_positions WHERE code=?',('000001',)).fetchone()[0])
         self.assertNotIn('current_value',persisted)
 

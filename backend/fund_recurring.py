@@ -38,6 +38,7 @@ def context(plan, today, executed=None):
 def instruction():
     return ('输入fund_recurring是用户每周手动定投计划。仅当enabled=true时：'
         'fund_keys为空表示全部当前场外基金参与评估，绝不表示没有基金参与；scope=all_current_funds时无需用户逐只勾选。'
+        '单标的输入有security_in_scope时，以该字段核对本基金是否参加计划。'
         '每个场外基金建议增加fund_weight字段（0到100的相对分配权重），0表示本周不投；买入方向仍用hold，卖出方向用reduce/exit，与本周投入分开判断。'
         '每只基金同时给fund_decision：invest=证据支持投入，no_add=有具体依据建议本周不追加，insufficient_data=关键资料不足无法判断；资料缺失不能写成已证实不宜投资。'
         '基准金额是正常周投入起点；只有配置偏离、风险变化或有依据的机会差异才建议上下调整。不要把等到最佳估值、完整实时持仓或个人渠道费率全部已知作为所有基金定投的统一前提。'

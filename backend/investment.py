@@ -159,6 +159,7 @@ def proposal_instruction():
         '基金只给hold/reduce/exit/observe定性配置建议；'
         '回本是用户可比较的退出偏好，不能作为唯一持有依据，也不能因反对成本锚定就机械清仓。不把历史基金披露当当前敞口。买卖须有目标范围、合理价格区间和至少一项可用事实证据。'
         '价格区间须有明确证据，仅有当前报价不能支持买卖，至少引用一项非报价事实。前复权均线不能直接当实际买卖价。退出目标设0。'
+        '每条建议给review_plan，字段check（下一步具体核对什么以及查看何种来源）、when（已知日期或明确复查事件）、missing_data（确实缺少的关键资料列表）。先说明判断、反证和失效条件再提出执行参数。缺证据时给补核路径，不猜数据、日期或价格。'
         'execution_prices是经报价基准核对的未复权历史价，可结合基本面或仓位事实制定条件区间；须在reason说明为什么采取该价格及目的（超配调整、逻辑失效退出或择价），不能只抄历史高低点。'
         '已确认需要退出或超配减仓时不必等待“最佳卖点”，可提出有证据支持、包含当前可执行价的审慎区间；仍须明确目标、风险与失效条件。资料或价格核验不通过则保持观察。'
         '先考虑原持仓与留现金，不能为了用完现金而买入。新闻社区与旧模型报告不是独立事实，'
@@ -215,6 +216,15 @@ def parse_proposals(text, assets, evidence_ids, fund_recurring=False):
         if invalid:
             raise EvidenceReferenceError(item['key'],invalid,available)
         p = {f: item[f] for f in ('key', 'action', 'priority', 'reason', 'risks', 'invalidations', 'evidence_ids')}
+        revisit=item.get('review_plan')
+        if revisit is not None:
+            if not isinstance(revisit,dict) or any(not isinstance(revisit.get(field),str) or
+                    not revisit[field].strip() or len(revisit[field])>500 for field in ('check','when')):
+                raise ValueError('复查安排须有具体核对事项和复查时间或事件')
+            missing=revisit.get('missing_data',[])
+            if not isinstance(missing,list) or len(missing)>8 or any(not isinstance(v,str) or not v.strip() or len(v)>300 for v in missing):
+                raise ValueError('复查安排的资料缺项无效')
+            p['review_plan']=dict(check=revisit['check'].strip(),when=revisit['when'].strip(),missing_data=missing)
         direction=item.get('direction',action)
         if direction not in ('buy','add','hold','reduce','exit','observe') or (direction!=action and not (
                 (action=='observe' and direction in ('reduce','exit')) or

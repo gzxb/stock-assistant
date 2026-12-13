@@ -4,7 +4,7 @@ from datetime import datetime
 from unittest.mock import patch
 import httpx
 from research import TZ
-from research_sources import collect, fund_profile, fund_holdings, fund_history, financial, overlaps, relative_performance, model_evidence, _cache, valuation_history, announcement_texts, linked_holdings, industry_history, benchmark, BENCHMARKS
+from research_sources import collect, fund_profile, fund_holdings, fund_history, financial, overlaps, relative_performance, model_evidence, _cache, valuation_history, peer_valuation, valuation_cohort, announcement_texts, linked_holdings, industry_history, benchmark, BENCHMARKS
 from research_sources import fund_allocation, fof_holdings
 
 
@@ -105,6 +105,26 @@ class SourceTests(unittest.TestCase):
         rows[-1]['PE_TTM']=-2
         with patch('research_sources.request',return_value=self.response(json={'result':{'data':rows[::-1]}})):
             self.assertIsNone(valuation_history('000001','SZ')['percentiles']['pe_ttm']['percentile_pct'])
+
+    def test_peer_valuation_excludes_target_and_rejects_inconsistent_snapshot(self):
+        own=dict(status='available',industry='银行',source_industry_code='475',end_date='2026-11-04')
+        rows=[dict(SECURITY_CODE=f'{i+1:06}',TRADE_DATE=own['end_date'],ORIG_BOARD_CODE='475',
+                   BOARD_NAME='银行',PE_TTM=pe,PB_MRQ=pb)
+              for i,(pe,pb) in enumerate([(15,2),(4,1),(6,-1),(10,2),(12,3),(8,4),(-2,None)])]
+        self.addCleanup(valuation_cohort.cache_clear)
+        def response(data,count=len(rows)):
+            return self.response(json={'result':{'data':data,'count':count}})
+        with patch('research_sources.collect',return_value=own),patch('research_sources.request',return_value=response(rows)):
+            result=peer_valuation('000001','SZ')
+        self.assertEqual(result['peer_count'],6)
+        self.assertEqual(result['metrics']['pe_ttm'],
+                         dict(current='15',median='8',premium_pct='87.50',samples=5))
+        self.assertEqual(result['metrics']['pb'],dict(current='2',median=None,premium_pct=None,samples=4))
+        for invalid in (rows[:-1],rows[:-1]+[rows[0]],rows[:-1]+[{**rows[-1],'TRADE_DATE':'2026-11-03'}]):
+            valuation_cohort.cache_clear()
+            with patch('research_sources.collect',return_value=own),patch('research_sources.request',return_value=response(invalid)):
+                with self.assertRaises(ValueError):
+                    peer_valuation('000001','SZ')
 
     def test_announcement_limits_and_model_excerpt(self):
         index={'status':'available','items':[dict(article_id='AN123',url='https://example.invalid',risk_keywords=[])]}

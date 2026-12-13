@@ -12,7 +12,7 @@ import httpx
 from bs4 import BeautifulSoup
 from pypdf import PdfReader
 from research import TZ
-from research_sources import request, numeric, clean, collect, fund_page, select_stock_documents
+from research_sources import request, numeric, clean, collect, fund_page, select_stock_documents, announcement_risk_keywords
 
 DATA_HOSTS=('https://datacenter-web.eastmoney.com/api/data/v1/get',
             'https://datacenter.eastmoney.com/api/data/v1/get')
@@ -55,6 +55,8 @@ def data_rows(report,sort,code=None,size=12,extra_filter='',allow_empty=False):
 FIN_FIELDS={'TOTALOPERATEREVE':'营业收入元','PARENTNETPROFIT':'归母净利润元',
     'KCFJCXSYJLR':'扣非净利润元','ROEJQ':'加权ROE百分比','XSMLL':'毛利率百分比',
     'ZCFZL':'资产负债率百分比','NETCASH_OPERATE_PK':'经营现金流元','TOTAL_ASSETS_PK':'总资产元'}
+BANK_FIELDS={'NET_INTEREST_MARGIN':'净息差百分比','NONPERLOAN':'不良贷款率百分比',
+             'NEWCAPITALADER':'资本充足率百分比'}
 
 def financial_trends(code,market):
     rows,meta=data_rows('RPT_F10_FINANCE_MAINFINADATA','REPORT_DATE',code,12)
@@ -63,8 +65,11 @@ def financial_trends(code,market):
         period=day(r['REPORT_DATE']);published=day(r.get('NOTICE_DATE'))
         if period in seen:raise ValueError('报告期重复')
         seen.add(period)
-        reports.append(dict(report_date=period,published_date=published,
-                            values={label:numeric(r.get(k)) for k,label in FIN_FIELDS.items()}))
+        values={label:numeric(r.get(k)) for k,label in FIN_FIELDS.items()}
+        for field,label in BANK_FIELDS.items():
+            value=numeric(r.get(field))
+            if value is not None:values[label]=value
+        reports.append(dict(report_date=period,published_date=published,values=values))
     reports.sort(key=lambda r:r['report_date'])
     if not reports or not any(v is not None for r in reports for v in r['values'].values()):raise ValueError('有效财务字段为空')
     by_date={r['report_date']:r for r in reports}
@@ -266,7 +271,7 @@ def official_announcements(code,market):
         attachment=safe_url(urljoin('https://static.cninfo.com.cn/',r['adjunctUrl']),{'static.cninfo.com.cn'})
         if not urlparse(attachment).path.lower().endswith('.pdf'):continue
         items.append(dict(title=title,date=date,article_id=identifier,pdf_url=attachment,url=attachment,
-            risk_keywords=[w for w in ('退市','风险警示','立案','处罚','诉讼','担保','减持','亏损') if w in title]))
+            risk_keywords=announcement_risk_keywords(title)))
     return dict(source='巨潮资讯官方公告索引',url='https://www.cninfo.com.cn/',items=items,
         notes='根据官方目录机构ID及证券代码双重核对，最近20条公告；关键词只用于筛选，不是风险事件结论。')
 

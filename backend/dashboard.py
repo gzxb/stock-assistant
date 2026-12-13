@@ -1,7 +1,18 @@
 """Read-only dashboard valuation; daily trading cash flows are not investment gains."""
-import asyncio,json
-from business_state import cash_state, quote_valid, result_status
+import asyncio,json,re
+from business_state import read_cash, quote_price, quote_valid, result_status
 from decimal import Decimal,ROUND_HALF_UP
+from fastapi import HTTPException
+from pydantic import BaseModel
+from portfolio_review import build as portfolio_review,read_preferences,saved_risk_facts
+from thesis_tracking import read_tracks,recent_sources,review_queue,research_changes
+from investment import digest, key as security_key
+
+SEEN_PREFIX = 'dashboard-review-seen:'
+
+
+class SeenReview(BaseModel):
+ tokens: list[str]
 
 def quote_period(now,kind,calendar):
  if kind=='fund':return 'fund:'+str(int(now.timestamp())//1800)
@@ -23,7 +34,90 @@ def daily_pnl(quantity,price,previous,trades):
  if q<0:raise ValueError('无法还原昨收持仓')
  return Decimal(quantity)*Decimal(price)-q*Decimal(previous)+flow
 
-def install(app,db,assets,stock_quote,fund_quote,clock,calendar):
+
+def judgment_items(queue, seen):
+ def item(kind, identity, name, next_step, change, review=None):
+  tokens, reasons, priorities = [], [], []
+
+  def unseen(trigger):
+   token = digest([kind, identity, trigger])
+   if token in seen:
+    return False
+   tokens.append(token)
+   return True
+
+  def reason(text, priority):
+   reasons.append(text)
+   priorities.append(priority)
+
+  if change:
+   facts = [fact for fact in change['facts'] if unseen(['disclosure', fact['fingerprint']])]
+   if any(fact['kind']=='financial' or fact.get('risk_keywords') or
+          (fact['kind']=='allocation' and any(row['before']!=row['after'] for row in fact['values'])) for fact in facts):
+    reason('有新披露证据', 1)
+   elif facts:
+    reason('有一般披露更新', 3)
+   current = change['current']
+   model_changed = change['direction_changed'] and unseen(['model', current['kind'],
+       change['previous'], change['previous_adjustment'], current['direction'], current.get('adjustment')])
+   if model_changed and not facts:
+    reason('研究建议重新评估', 3)
+   change = {**change, 'facts':facts, 'direction_changed':model_changed} if facts or model_changed else None
+
+  if review:
+   due = review['due'] and unseen(['due', review['revision'], review['review_on']])
+   holding_changed = review['holding_changed'] and unseen(['holding', review['revision'], review['current_quantity']])
+   if due:
+    reason('已到复查日期', 2)
+   if holding_changed:
+    reason('持仓数量已变化', 3)
+   details = dict(review={**review, 'due':due, 'holding_changed':holding_changed, 'changed':change})
+  else:
+   details = dict(change=change)
+  if priorities:
+   return dict(priority=min(priorities),kind=kind,id=identity,title=name,reason=' · '.join(reasons),
+               next_step=next_step,seen_tokens=tokens,**details)
+
+ items = [item('thesis', row['id'], row['name'], row['next_step'], row['changed'], row) for row in queue['theses']]
+ items += [item('research', row['current']['key'], row['name'], '比较原判断与本次研究，再决定是否继续观察。', row)
+           for row in queue['changed']]
+ return [row for row in items if row is not None]
+
+
+def review_items(queue, portfolio, seen, *, live):
+ items=[]
+ def add(priority, kind, identity, title, reason, next_step, **details):
+  items.append(dict(priority=priority,kind=kind,id=identity,title=title,reason=reason,next_step=next_step,**details))
+ for issue in portfolio['issues']:
+  code=issue['code']
+  if code=='valuation_incomplete' and not live:continue
+  limits=('stock_over_limit','industry_over_limit')
+  titles=dict(cash_below_reserve='可用资金低于储备',cash_unconfirmed='可用资金待确认',
+              settings_unconfirmed='组合设置待确认',stock_over_limit='股票仓位超过上限',
+              industry_over_limit='行业集中度超过上限',industry_incomplete='行业归类待补齐',
+              valuation_incomplete='部分持仓缺少有效行情')
+  next_step='打开持仓与资金，核对可用余额。' if code.startswith('cash_') else (
+   '查看组合约束和涉及的持仓。' if code in limits else '先补齐资料，再判断仓位。'
+   if code!='settings_unconfirmed' else '确认资金储备与仓位上限。')
+  add(0 if code=='cash_below_reserve' or code in limits else 4,'constraint',code+str(len(items)),
+      titles.get(code,'组合约束待核对'),issue['text'],next_step,code=code)
+ for row in portfolio['priorities']:
+  if row['single_over_limit']:
+   add(0,'constraint',row['key'],row['name']+'的仓位超过单只上限',row['reasons'][0],
+       '查看仓位依据，再决定是否调整。',code='single_over_limit')
+ for row in queue['alerts']:
+  verb='达到' if row['direction']=='above' else '跌至'
+  add(2,'alert',row['id'],row['name']+' · 价格提醒',f"报价 {row['price']} 元，{verb}所设阈值 {row['threshold']} 元。",
+      '核对行情时间和原先设置的价格条件。',alert=row)
+ if queue['watches']:
+  add(5,'watch','watch','观察待办',f"{queue['watches']} 项有待人工核对。",'查看原观察条件。')
+ if queue['pending']:
+  add(6,'pending','pending','已登记的待记账事项',f"{queue['pending']} 项手动标记为已下单。",'打开原方案核对已登记的事项。')
+ items.extend(judgment_items(queue, seen))
+ return sorted(items,key=lambda item:item['priority'])
+
+
+def install(app,db,read_assets,stock_quote,fund_quote,clock,calendar):
  locks={}
  async def quote(a,force):
   identity='dashboard-quote:'+':'.join((a['market'],a['kind'],a['code']))
@@ -36,11 +130,86 @@ def install(app,db,assets,stock_quote,fund_quote,clock,calendar):
    if q.get('code')!=a['code']:raise ValueError('代码不匹配')
    with db() as c:c.execute('INSERT OR REPLACE INTO settings VALUES (?,?)',(identity,json.dumps(dict(period=period,quote=q))))
    return q
+ def review_context(c,current,captured_at):
+   day=captured_at.date().isoformat()
+   cash=read_cash(c)
+   settings=read_preferences(c)
+   disclosures,industries=saved_risk_facts(c) if any(asset['kind']!='stock' for asset in current) or settings.get('industry_limit') is not None else ([],{})
+   tracks=read_tracks(c,active_only=True)
+   tracked_keys={track['origin']['key'] for track in tracks}
+   held_by_key={security_key(asset):asset for asset in current}
+   held_keys=set(held_by_key)
+   sources=recent_sources(c,tracked_keys|held_keys)
+   queue=review_queue(tracks,sources,current,day)
+   changed=research_changes(sources,held_keys-tracked_keys,calendar.previous(captured_at.date()) or day)
+   for change in changed:
+    change['name']=held_by_key[change['current']['key']].get('name') or change['name']
+   alerts=[dict(id=r[0],name=r[1],code=r[2],at=r[3],price=r[4],direction=r[5],threshold=r[6],source_time=r[7]) for r in c.execute(
+    'SELECT id,name,code,triggered_at,price,direction,threshold,source_time FROM alert_events WHERE acknowledged_at IS NULL ORDER BY triggered_at DESC LIMIT 5')]
+   watches=c.execute("SELECT COUNT(*) FROM settings WHERE id LIKE 'watch:%' AND json_extract(body,'$.done')=0").fetchone()[0]
+   active=c.execute("SELECT json_extract(body,'$.id') FROM settings WHERE id='selected-action-plan'").fetchone()
+   pending=c.execute("SELECT COUNT(*) FROM settings,json_each(settings.body) AS feedback WHERE settings.id=? AND json_extract(feedback.value,'$.state')='submitted'",
+                     ('action-feedback:'+active[0],)).fetchone()[0] if active and active[0] else 0
+   seen={r[0][len(SEEN_PREFIX):] for r in c.execute("SELECT id FROM settings WHERE id LIKE 'dashboard-review-seen:%'")}
+   return cash,settings,disclosures,industries,dict(theses=queue,tracked=len(tracks),
+    changed=changed,alerts=alerts,watches=watches,pending=pending,plan_id=active[0] if active else None),seen
+
+ def overview(rows, context, captured_at, *, live):
+  cash,settings,disclosures,industries,queue,seen=context
+  portfolio=portfolio_review([{**row,'industry':industries.get(security_key(row))} for row in rows],
+                            cash,settings,disclosures,captured_at.isoformat())
+  items=review_items(queue,portfolio,seen,live=live)
+  theses=[item['review'] for item in items if item['kind']=='thesis']
+  changes=[item['change'] for item in items if item['kind']=='research']
+  return dict(cash=cash,account_captured_at=captured_at.isoformat(),portfolio_review=portfolio,
+              review_queue={**queue,'today':captured_at.date().isoformat(),'theses':theses[:8],
+                            'thesis_count':len(theses),'changed':changes[:5],
+                            'items':[item for item in items if item['priority']<3],
+                            'other_items':[item for item in items if item['priority']>=3]})
+
+ @app.get('/api/dashboard/reviews')
+ def local_reviews():
+  with db() as c:
+   if not c.in_transaction:c.execute('BEGIN')
+   captured_at=clock()
+   _, current=read_assets(c)
+   context=review_context(c,current,captured_at)
+   cached=[]
+   for asset in current:
+    identity='dashboard-quote:'+':'.join((asset['market'],asset['kind'],asset['code']))
+    row=c.execute('SELECT body FROM settings WHERE id=?',(identity,)).fetchone()
+    q=json.loads(row[0]).get('quote',{}) if row else {}
+    valid=q.get('code')==asset['code'] and quote_valid(asset,q,captured_at,calendar)[0]
+    cached.append({**asset,'quote_usable':valid,'market_value':money(quote_price(asset,q)*Decimal(asset['quantity'])) if valid else None})
+  return overview(cached,context,captured_at,live=False)
+
+ @app.post('/api/dashboard/reviews/seen')
+ def mark_review_seen(body:SeenReview):
+  if not body.tokens or len(body.tokens)>16 or any(not re.fullmatch('[0-9a-f]{64}', token) for token in body.tokens):
+   raise ValueError('待复查事项标识无效')
+  with db() as c:
+   c.execute('BEGIN IMMEDIATE')
+   captured_at=clock()
+   _, current=read_assets(c)
+   _,_,_,_,queue,seen=review_context(c,current,captured_at)
+   requested=set(body.tokens)-seen
+   if requested:
+    if not any(requested.issubset(item['seen_tokens']) for item in judgment_items(queue,seen)):
+     raise HTTPException(status_code=409, detail='待办已变化，已重新读取当前事项。')
+    c.executemany('INSERT INTO settings VALUES (?,?)',
+                  [(SEEN_PREFIX+token,json.dumps({'at':captured_at.isoformat()})) for token in requested])
+  return {'ok':True}
+
  @app.get('/api/dashboard')
  async def dashboard(force:bool=False):
-  state,current=assets();day=clock().date().isoformat()
   with db() as c:
-   trades=[json.loads(r[0]) for r in c.execute('SELECT body FROM transactions') if json.loads(r[0]).get('date')==day]
+   if not c.in_transaction:c.execute('BEGIN')
+   captured_at=clock()
+   day=captured_at.date().isoformat()
+   state,current=read_assets(c)
+   context=review_context(c,current,captured_at)
+   records=(json.loads(r[0]) for r in c.execute('SELECT body FROM transactions'))
+   trades=[record for record in records if record.get('date')==day]
    latest=[dict(id=r[0],purpose=r[1],status=r[2],time=r[3],result_status=result_status(json.loads(r[4] or '{}')) if r[2]=='completed' else r[2]) for r in c.execute('SELECT id,purpose,status,requested_at,input_json FROM analyses ORDER BY requested_at DESC LIMIT 3')]
   def key(a):return (a['market'],a['kind'],a['code'])
   positions={key(a):dict(a) for a in current}
@@ -75,5 +244,6 @@ def install(app,db,assets,stock_quote,fund_quote,clock,calendar):
   rows=await asyncio.gather(*(one(a) for a in positions.values()))
   stocks=[r for r in rows if r['kind']!='fund'];held=[r for r in rows if Decimal(r['quantity'])>0]
   def total(items,field):return money(sum((Decimal(r[field]) for r in items),Decimal(0))) if items and all(r.get(field) is not None for r in items) else None
-  return dict(at=clock().isoformat(),rows=rows,stock_day_pnl=total(stocks,'day_pnl'),market_value=total(held,'market_value'),holding_pnl=total(held,'pnl'),cash=cash_state(db),valid_valuation=sum(r.get('quote_usable') is True for r in held),stale=sum(r.get('market_value') is not None and r.get('quote_usable') is not True for r in held),latest=latest,missing=sum(r.get('market_value') is None for r in held))
+  return dict(at=clock().isoformat(),rows=rows,stock_day_pnl=total(stocks,'day_pnl'),market_value=total(held,'market_value'),holding_pnl=total(held,'pnl'),valid_valuation=sum(r.get('quote_usable') is True for r in held),stale=sum(r.get('market_value') is not None and r.get('quote_usable') is not True for r in held),latest=latest,missing=sum(r.get('market_value') is None for r in held),
+              **overview(held,context,captured_at,live=True))
  return quote

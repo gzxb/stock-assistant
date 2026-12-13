@@ -68,7 +68,7 @@ def parse(text, assets, studies, with_funds):
     rows=data.get('portfolio_decisions');allowed={key(a):a for a in assets};by={s['key']:s for s in studies}
     if not isinstance(rows,list) or len(rows)>len(allowed):raise PortfolioDecisionError('portfolio_decisions','组合取舍须为列表，每只输入证券最多一项')
     seen={};adjustments=[];limit=max(9,len(allowed))
-    inherited={'action','direction','reason','risks','invalidations','evidence_ids','target_min','target_max','price_min','price_max','exit_review','holding_review','recovery_review','fund_decision'}
+    inherited={'action','direction','reason','risks','invalidations','evidence_ids','target_min','target_max','price_min','price_max','exit_review','holding_review','recovery_review','fund_decision','review_plan'}
     for original in rows:
         if not isinstance(original,dict):raise PortfolioDecisionError('portfolio_decisions.item','每项组合取舍须为对象')
         r=copy.deepcopy(original);identity=r.get('key')

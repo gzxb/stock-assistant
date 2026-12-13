@@ -18,12 +18,13 @@ Object.assign(datasetNames,researchNames);
 const active=['queued','collecting','analyzing'];
 const status:any={partial:'部分完成，存在缺项',stale:'账户已变化，需重新核对',queued:'排队中',collecting:'采集行情',analyzing:'等待模型',completed:'已完成',failed:'失败',cancelled:'已取消',interrupted:'服务重启时中断'};
 
-export default function Analysis({visible}:{visible:boolean}){
+export default function Analysis({visible,navigate}:{visible:boolean;navigate:(page:string)=>void}){
   const [options,setOptions]=useState<any[]>([]);
   const [history,setHistory]=useState<any[]>([]);
   const [scope,setScope]=useState('portfolio');
   const [security,setSecurity]=useState('');
   const [current,setCurrent]=useState<any>(null);
+  const [evidenceTarget,setEvidenceTarget]=useState<{id:string;key:string}|null>(null);
   const [busy,setBusy]=useState(false);
   const [message,setMessage]=useState('');
 
@@ -33,7 +34,20 @@ export default function Analysis({visible}:{visible:boolean}){
     if(!security&&assets.length)setSecurity(assets[0].key);
   }
   useEffect(()=>{if(visible)refresh().catch(error=>setMessage(error.message));},[visible]);
-  useEffect(()=>{if(visible){const id=localStorage.getItem('stock-analysis-target');if(id){localStorage.removeItem('stock-analysis-target');api('analysis/'+encodeURIComponent(id)).then(setCurrent).catch(e=>setMessage(e.message))}}},[visible]);
+  useEffect(()=>{
+    if(!visible)return;
+    const id=localStorage.getItem('stock-analysis-target');
+    const key=localStorage.getItem('stock-analysis-security-target');
+    localStorage.removeItem('stock-analysis-target');
+    localStorage.removeItem('stock-analysis-security-target');
+    setEvidenceTarget(id&&key?{id,key}:null);
+    if(id)api('analysis/'+encodeURIComponent(id)).then(setCurrent).catch(e=>setMessage(e.message));
+  },[visible]);
+  useEffect(()=>{
+    if(!visible||!evidenceTarget||current?.id!==evidenceTarget.id)return;
+    const section=document.getElementById('analysis-evidence-'+evidenceTarget.key) as HTMLDetailsElement|null;
+    if(section){section.open=true;section.scrollIntoView({block:'start'});section.querySelector('summary')?.focus({preventScroll:true});}
+  },[visible,current?.id,evidenceTarget]);
   useEffect(()=>{
     if(!visible||!current||!active.includes(current.status))return;
     const timer=setInterval(()=>{
@@ -58,7 +72,7 @@ export default function Analysis({visible}:{visible:boolean}){
 
   return <section className="analysis-page" style={{display:visible?'block':'none'}}>
     <section className="card analysis-card">
-      <small>固定证据后分层分析：市场 → 各标的 → 组合。组合分析会多次调用当前模型，最多同时分析两个标的。</small><h2>手动分析</h2>
+      <small>先核对组合约束，再按优先级研究各标的。组合分析最多同时研究两个标的。</small><h2>手动分析</h2>
       <div className="segmented"><button className={scope==='portfolio'?'selected':''} onClick={()=>setScope('portfolio')}>整个组合</button><button className={scope==='security'?'selected':''} onClick={()=>setScope('security')}>单只证券</button></div>
       {scope==='security'&&<label>选择证券<select value={security} onChange={event=>setSecurity(event.target.value)}>{options.map(item=><option key={item.key} value={item.key}>{item.name||'未命名'} · {item.code}</option>)}</select></label>}
       {options.length===0&&<p className="muted">当前没有可分析的持仓。先录入股票、ETF 或基金持仓。</p>}
@@ -67,7 +81,7 @@ export default function Analysis({visible}:{visible:boolean}){
       <FundLookthrough assets={current?.input?.assets||[]}/>
       {current&&<ChatEntry securityKey={current.scope==='security'&&current.security?[current.security.market,current.security.kind,current.security.code].join('|'):undefined} reportTaskId={'analysis:'+current.id}/>}
       {canRetryAnalysis(current)&&<button disabled={busy} onClick={async()=>{setBusy(true);try{setCurrent(await api('analysis/'+current.id+'/retry',{}));await refresh()}catch(e:any){setMessage(e.message)}finally{setBusy(false)}}}>按原证据重试未完成阶段（6小时内）</button>}
-      <ResearchEvidence input={current?.input}/>
+      <ResearchEvidence input={current?.input} recordId={current?.status==='completed'?current.id:undefined} navigate={navigate}/>
       {(current?.input?.fund_overlap?.direct_fund_matches?.length>0||current?.input?.fund_overlap?.fof_stock_matches?.length>0)&&<details style={{marginTop:12}}><summary>FOF披露重叠线索</summary><p className="muted">{current.input.fund_overlap.notes}</p>{current.input.fund_overlap.direct_fund_matches?.map((r:any)=><p key={r.fund_code+r.code}>{r.fund_code} 披露持有你直接持有的基金 {r.name} {r.code}，占母基金净资产 {r.parent_weight_pct}% · {r.report_date}</p>)}{current.input.fund_overlap.fof_stock_matches?.map((r:any)=><p key={r.fund_code+r.child_fund_code+r.market+r.code}>{r.fund_code} → {r.child_fund_code} → {r.name} {r.code} · 母基金报告期 {r.parent_report_date} / 子基金报告期 {r.child_report_date} · 子基金披露股票占比 {r.child_stock_weight_pct}%（非母基金占比）</p>)}</details>}
       {(current?.input?.assets||[]).filter((a:any)=>a.research?.fof_holdings).map((asset:any)=>{const data=asset.research.fof_holdings;return <details key={'fof'+asset.market+asset.code} style={{marginTop:12}}><summary>{asset.name} · 披露基金持仓与一层穿透</summary><p className="muted">{data.reason||data.notes} {data.report_date&&'母基金报告期：'+data.report_date}</p>{data.status==='available'&&<><p>披露基金 {data.disclosed_funds?.length||0} 只 · 子基金采集成功 {data.available_count} / {data.selected_count} 只</p><div className="tablewrap"><table><thead><tr><th>披露基金</th><th>占母基金净资产</th><th>子基金报告期/状态</th><th>子基金披露股票重仓</th></tr></thead><tbody>{(data.disclosed_funds||[]).map((fund:any)=>{const child=data.children?.find((c:any)=>c.code===fund.code);return <tr key={fund.code}><td>{fund.name} · {fund.code}</td><td>{fund.weight_pct}%</td><td>{child?(child.status==='available'?child.report_date:child.reason||'暂不可用'):'本次未采集'}</td><td>{child?.status==='available'?(child.stocks?.length?child.stocks.map((s:any)=>`${s.name} ${s.code}（子基金占比${s.weight_pct}%）`).join('、'):'接口未返回股票重仓，不能据此认定无股票敞口'):'—'}</td></tr>})}</tbody></table></div></>}</details>})}
       {current?.input?.assets?.some((a:any)=>a.research?.fund_allocation)&&<details style={{marginTop:12}}><summary>基金披露资产配置</summary><p className="muted">按披露报告期显示，非实时仓位；占净资产比例可能不合计100%，不能据此推断未披露资产。</p><div className="tablewrap"><table><thead><tr><th>基金</th><th>报告期/状态</th><th>股票占净比</th><th>债券占净比</th><th>现金占净比</th><th>净资产（亿元）</th></tr></thead><tbody>{current.input.assets.filter((a:any)=>a.research?.fund_allocation).map((a:any)=>{const data=a.research.fund_allocation;const latest=data.latest||{};const pct=(v:any)=>v!=null?v+'%':'—';return <tr key={a.market+a.kind+a.code}><td>{a.name} · {a.code}</td><td>{data.status==='available'?data.report_date:data.reason||'暂不可用'}</td><td>{pct(latest.stock_weight_pct)}</td><td>{pct(latest.bond_weight_pct)}</td><td>{pct(latest.cash_weight_pct)}</td><td>{latest.net_assets_100m_cny??'—'}</td></tr>})}</tbody></table></div></details>}

@@ -76,6 +76,41 @@ class FrameworkTests(unittest.TestCase):
         sector['bars']=dates[1:]
         self.assertFalse(any('相对行业' in m['label'] for m in self.build([a],[e])['stocks'][0]['metrics']))
 
+    def test_profitability_uses_known_same_period_values_and_sector_specific_metrics(self):
+        a=stock()
+        values={'归母净利润元':'120','扣非净利润元':'70','经营现金流元':'-10','毛利率百分比':'12',
+                '净息差百分比':'1.8','不良贷款率百分比':'1','资本充足率百分比':'13'}
+        reports=[dict(report_date='2026-09-30',published_date='2026-10-29',values=values),
+                 dict(report_date='2025-09-30',published_date='2025-10-30',values={**values,
+                     '归母净利润元':'100','扣非净利润元':'80','毛利率百分比':'10','净息差百分比':'2'}),
+                 dict(report_date='2026-06-30',published_date='2026-08-30',values={}),
+                 dict(report_date='2025-09-30',published_date='2026-11-06',values={})]
+        finance=dict(status='available',reports=reports)
+        def factors(industry):
+            return self.build([{**a,'industry':industry}],[{**a,'research':{'financial_trends':finance}}])['stocks'][0]['profitability']
+        normal=factors('半导体')
+        self.assertEqual(normal['previous_period'],'2025-09-30')
+        self.assertEqual(normal['rows'][-1]['change'],'2.00')
+        self.assertEqual(len(normal['signals']),2)
+        bank=factors('银行Ⅱ')
+        self.assertEqual([r['label'] for r in bank['rows']],['净息差','不良贷款率','资本充足率'])
+        self.assertEqual((bank['rows'][0]['change'],bank['rows'][0]['change_unit']),('-0.20','个百分点'))
+        self.assertEqual(bank['signals'],[])
+
+    def test_peer_metrics_only_pair_with_matching_history(self):
+        a=stock()
+        history=dict(status='available',industry='银行',end_date='2026-11-04',
+                     percentiles={'pe_ttm':dict(current='12',percentile_pct='20.0')})
+        metrics={field:dict(current='12.0',median='15',premium_pct='-20',samples=7) for field in ('pe_ttm','pb')}
+        peers=dict(status='available',end_date='2026-11-04',industry='银行',peer_count=7,metrics=metrics)
+        evidence=dict(research=dict(valuation_history=history,peer_valuation=peers))
+        def comparison():return self.build([a],[{**a,**evidence}])['stocks'][0]['peer_valuation']
+        self.assertEqual(comparison()['rows'][0]['history_percentile'],'20.0')
+        history['end_date']='2026-11-03'
+        self.assertIsNone(comparison()['rows'][0]['history_percentile'])
+        peers['end_date']='2026-11-06'
+        self.assertEqual(comparison()['status'],'unavailable')
+
     def test_zero_limit_and_unknown_increment(self):
         a=stock();f=fund(name='ETF联接')
         frame=self.build([a,f],[{**f,'research':research()}],prefs={**DEFAULTS,'single_limit':'0'})

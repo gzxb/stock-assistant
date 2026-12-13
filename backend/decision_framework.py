@@ -50,6 +50,81 @@ def known_date(value,today):
     except (ValueError,TypeError):return False
 
 
+def profitability(reports, latest, industry, evidence_id, url):
+    if not latest:
+        return dict(status='unavailable',reason='缺少已披露且带日期的财务数据。')
+    if not industry or industry in ('未确认','未知','--','-'):
+        return dict(status='unavailable',reason='行业未确认，无法选择盈利质量对照口径。')
+    period=latest['report_date']
+    prior_period=f'{int(period[:4])-1:04d}{period[4:]}'
+    prior=max((r for r in reports if r['report_date']==prior_period),key=lambda r:r['published_date'],default={})
+    current=latest.get('values',{})
+    previous=prior.get('values',{})
+    bank='银行' in industry
+    other_finance=not bank and bool(re.search('证券|保险|金融',industry))
+    if bank:
+        fields=(('净息差百分比','净息差','%'),('不良贷款率百分比','不良贷款率','%'),
+                ('资本充足率百分比','资本充足率','%'))
+        context='净息差反映息差收益，不良贷款率与资本充足率分别反映资产质量和资本缓冲；按同报告期比较。'
+    elif other_finance:
+        fields=(('归母净利润元','归母净利润','元'),('扣非净利润元','扣非净利润','元'),
+                ('加权ROE百分比','加权ROE','%'))
+        context='非银金融按已披露利润及ROE对照，行业经营指标需另核对。累计ROE未年化。'
+    else:
+        fields=(('归母净利润元','归母净利润','元'),('扣非净利润元','扣非净利润','元'),
+                ('经营现金流元','经营现金流','元'),('毛利率百分比','毛利率','%'))
+        context='利润和经营现金流按累计值看，单期背离需结合营运资本、季节性和非经常性项目核对。'
+    rows=[]
+    for field,label,unit in fields:
+        before,after=number(previous.get(field)),number(current.get(field))
+        change=None
+        if before is not None and after is not None:
+            if unit=='%':change=after-before
+            elif before>0:change=(after/before-1)*100
+        rows.append(dict(label=label,unit=unit,current=money(after) if after is not None else None,
+                         previous=money(before) if before is not None else None,
+                         change=money(change) if change is not None else None,
+                         change_unit='个百分点' if unit=='%' else '%'))
+    signals=[]
+    if not bank and not other_finance:
+        profit,core,flow=(number(current.get(field)) for field in ('归母净利润元','扣非净利润元','经营现金流元'))
+        old_profit,old_core=(number(previous.get(field)) for field in ('归母净利润元','扣非净利润元'))
+        if None not in (profit,core,old_profit,old_core) and profit>old_profit and core<old_core:
+            signals.append('归母利润高于上年同期，扣非利润却下降，核对非经常性项目。')
+        if profit is not None and profit>0 and flow is not None and flow<0:
+            signals.append('累计归母利润为正，经营现金流为负，核对回款、存货和付款节奏。')
+        elif None not in (profit,old_profit,flow) and profit>old_profit:
+            old_flow=number(previous.get('经营现金流元'))
+            if old_flow is not None and flow<old_flow:
+                signals.append('归母利润高于上年同期，经营现金流却下降，核对收益能否转成现金。')
+    available=any(row['current'] is not None for row in rows)
+    return dict(status='available' if available else 'unavailable',
+                industry=industry,context=context,report_date=period,published_date=latest['published_date'],
+                previous_period=prior.get('report_date'),rows=rows,signals=signals,evidence_id=evidence_id,url=url,
+                reason=None if available else '本报告期缺少适用指标。')
+
+
+def industry_valuation(peer, valuation, today, evidence_id):
+    if not peer:
+        return None
+    session=peer.get('end_date')
+    if not usable(peer) or not known_date(session,today) or not peer.get('metrics'):
+        return dict(status='unavailable',reason=peer.get('reason') or '未取得有明确日期的同行估值样本。')
+    context=dict(status='available',date=session,industry=peer['industry'],peer_count=peer['peer_count'],
+                 note=peer.get('notes'),url=peer.get('url'),evidence_id=evidence_id)
+    can_show_history=usable(valuation) and valuation.get('end_date')==session
+    rows=[]
+    for field,label in (('pe_ttm','滚动市盈率 (PE TTM)'),('pb','市净率 (PB MRQ)')):
+        metric=peer['metrics'][field]
+        history=valuation.get('percentiles',{}).get(field,{})
+        matching=can_show_history and number(metric['current'])==number(history.get('current'))
+        rows.append(dict(label=label,**metric,history_percentile=history.get('percentile_pct') if matching else None))
+    context['rows']=rows
+    if any(row['history_percentile'] is not None for row in rows):
+        context['supporting_evidence_ids']=[evidence_id, evidence_id.rsplit(':',1)[0]+':valuation_history']
+    return context
+
+
 def build(assets,evidence,cash,preferences,captured_at):
     today=captured_at[:10]; by={key(a):a for a in evidence.get('assets',[])}
     values={key(a):number(a.get('market_value')) if a.get('quote_usable') is not False else None for a in assets};cash=number(cash)
@@ -67,10 +142,13 @@ def build(assets,evidence,cash,preferences,captured_at):
                 if number(value) is not None:
                     metrics.append(dict(label=label,value=money(number(value)),unit=unit,evidence_id=k+':'+source,date=period,published_date=published,note=note))
             finance=research.get('financial_trends') or {}
-            reports=[r for r in finance.get('reports',[]) if known_date(r.get('published_date'),today) and known_date(r.get('report_date'),today)] if usable(finance) else []
-            latest=max(reports,key=lambda r:r['report_date']) if reports else {}
+            reports=[r for r in finance.get('reports',[]) if known_date(r.get('published_date'),today) and known_date(r.get('report_date'),today)
+                     and r['report_date']<=r['published_date']] if usable(finance) else []
+            latest=max(reports,key=lambda r:(r['report_date'],r['published_date'])) if reports else {}
             vals=latest.get('values',{});comparisons=latest.get('same_period_comparison',{})
             valuation=research.get('valuation_history') or {};industry=valuation.get('industry') or a.get('industry') or ''
+            peer=industry_valuation(research.get('peer_valuation'),valuation,today,k+':peer_valuation')
+            quality=profitability(reports,latest,industry,k+':financial_trends',finance.get('url'))
             financial_sector=bool(re.search('银行|证券|保险|金融',industry))
             for label in ('加权ROE百分比','资产负债率百分比','毛利率百分比'):
                 metric(label,vals.get(label),'%','financial_trends',latest.get('report_date'),latest.get('published_date'),
@@ -129,7 +207,8 @@ def build(assets,evidence,cash,preferences,captured_at):
                     metrics[-1]['supporting_evidence_ids']=[k+':capital_flow',k+':industry_capital_flow']
             excess=max(Decimal(0),(value or 0)-total*ceiling/100) if denominator and ceiling is not None else None
             stocks.append(dict(key=k,code=a['code'],name=a.get('name',a['code']),industry=industry or '未确认',
-                strategy=a.get('strategy_basis',{}).get('effective_strategy','pending'),metrics=metrics,weight_pct=ratio(value) if value is not None else None,
+                strategy=a.get('strategy_basis',{}).get('effective_strategy','pending'),metrics=metrics,
+                peer_valuation=peer,profitability=quality,weight_pct=ratio(value) if value is not None else None,
                 excess_value=money(excess) if excess is not None else None,market_value=money(value) if value is not None else None,
                 quote_time=(a.get('quote') or {}).get('source_time'),sellable=a.get('sellable'),
                 execution_note='超限金额仅按本次估值计算，不是委托额；退出/减仓方向与执行价格分开，未核实实时行情、可卖数量、交易状态前不生成订单。',
@@ -177,7 +256,7 @@ def build(assets,evidence,cash,preferences,captured_at):
         note='披露情景=直接股票+各非联接基金历史股票比例×本次估值。日期混合、杠杆和未知穿透可能存在；不是当前总权益仓位、上下界或对冲效果。债券比例可超过100%，不强制归一化。'),
         stocks=stocks,funds=funds,
         comparison_note='先决定资产用途，再在同用途基金中比较目标指数、公布费用及同口径表现；跨用途不按收益高低排名。',
-        instruction='股票按长期质量估值、波段量价及相对强弱、短期催化与流动性分别研究。不得套统一阈值或自动综合排名。引用须使用原始evidence_ids，派生指标不是新的独立证据。')
+        instruction='股票按长期质量估值、波段量价及相对强弱、短期催化与流动性分别研究。比较同行估值时交代日期、行业与样本，结合盈利质量解释差异并指出可推翻判断的事实。同行溢折价不等于目标涨跌幅，缺项不补造。不自动综合排名。引用须使用原始evidence_ids，派生指标不是新的独立证据。')
 
 
 def review(frame,weekly):

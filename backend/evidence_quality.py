@@ -16,9 +16,11 @@ def quality(name,data,as_of=None):
     result['latest_source_date']=max(dates) if dates else None
     if not dates:result['issues'].append('来源未提供明确数据日期')
     if data.get('stale'):result['issues'].append('本次刷新失败，使用最近成功资料；当前费率和申赎状态需重新核对')
-    if name in ('capital_flow','industry_capital_flow','market_breadth','valuation','benchmark','industry_history') and dates:
+    if name in ('capital_flow','industry_capital_flow','market_breadth','valuation','peer_valuation','benchmark','industry_history') and dates:
         parsed=datetime.fromisoformat(max(dates)).date()
         if (as_of.date()-parsed).days>4:result['issues'].append('行情日期距采集超过4天，需核对交易日及来源更新')
+    if name=='peer_valuation' and any(row.get('median') is None for row in data.get('metrics',{}).values()):
+        result['issues'].append('部分估值指标的正值同行不足5只，未计算中位数')
     if name in ('capital_flow','industry_capital_flow'):
         if data.get('missing_main_days'):result['issues'].append('部分日期主力净额缺失，相应窗口不能计算合计')
         if any(w.get('status')!='available' for w in data.get('windows',{}).values()):result['issues'].append('部分资金流窗口样本或关键字段不足')

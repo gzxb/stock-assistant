@@ -17,6 +17,7 @@ from model_errors import AnalysisRequestError, ChatModelFailure
 from chat_orchestrator import run as orchestrate
 
 ACTIVE=('queued','planning','executing','answering')
+CONFIRMATION_VERSION=2
 
 
 def install(app,db,assets,read_model,request_model,transaction_connection,frozen_model,shared_tasks,calendar,clock):
@@ -70,8 +71,9 @@ def install(app,db,assets,read_model,request_model,transaction_connection,frozen
                     r['confirmations']+=rows(c,'SELECT * FROM chat_confirmations WHERE token=? AND session_id=?',(token,r['session_id']))
         for item in r['confirmations']:
             for field in ('old_value','new_value','result_summary'):
-                item[field]=json.loads(item[field]) if item[field] else None
-                item[field]=scoped_value(session(r['session_id']),item['tool_name'],item[field])
+                value=json.loads(item[field]) if item[field] else None
+                if field=='new_value' and item['tool_version']==CONFIRMATION_VERSION:value=value['change']
+                item[field]=scoped_value(session(r['session_id']),item['tool_name'],value)
         r['usage']='用量未知'
         metrics=(r.get('budget') or {}).get('model_requests',[])
         measured=[m['tokens']['total_tokens'] for m in metrics if type((m.get('tokens') or {}).get('total_tokens')) is int]
@@ -231,7 +233,9 @@ def install(app,db,assets,read_model,request_model,transaction_connection,frozen
         token=(s['id'],identity)
         if token in monitors:return
         work=asyncio.create_task(follow_tasks(s,identity));monitors[token]=work
-        work.add_done_callback(lambda t:monitors.pop(token,None))
+        def forget(done):
+            if monitors.get(token) is done:monitors.pop(token)
+        work.add_done_callback(forget)
 
     def link_task(s,identity,rid):
         with db() as c:c.execute('INSERT OR IGNORE INTO chat_task_links(session_id,task_id,run_id,created_at,updated_at) VALUES (?,?,?,?,?)',(s['id'],identity,rid,now(),now()))
@@ -257,7 +261,7 @@ def install(app,db,assets,read_model,request_model,transaction_connection,frozen
                 valuation_rows=[r for r in valuation.get('rows',[]) if not target or key(r)==target])
             if not target:
                 result['valuation_summary']={k:v for k,v in valuation.items() if k not in ('rows','latest')}
-                result['funds']=await service.call('/api/funds-estimate')
+                result['funds']=valuation['cash']
                 result['constraints']=await service.call('/api/investment')
                 result['fund_week']=await service.call('/api/fund-execution')
                 from chat_allocation import check as allocation_check
@@ -411,6 +415,7 @@ def install(app,db,assets,read_model,request_model,transaction_connection,frozen
             rid=args.get('rule_id')
             old=next((r for r in existing if r['id']==rid and key(r)==target),None) if rid else None
             if rid and not old:raise ValueError('提醒不存在或证券不匹配')
+            if old:old={k:v for k,v in old.items() if k!='triggered'}
             a=scoped(s,args)[0]
             new={**(old or {k:a[k] for k in ('market','kind','code','name')}),
                  **{k:v for k,v in args.items() if k in ('direction','threshold','enabled')}}
@@ -481,16 +486,49 @@ def install(app,db,assets,read_model,request_model,transaction_connection,frozen
             return dict(ok=True,scope=scope,memory_id=value['id'])
         raise ValueError('禁止的写入工具')
 
+    async def confirmation_change(s,name,args,run_id):
+        target,old,new=await prepare(s,name,args,run_id)
+        related_state=None
+        if name in ('strategy','alert','adopt','fund_execution'):
+            related_state=next((a for a in assets()[1] if key(a)==target),None)
+        elif name=='feedback' and new['state']=='submitted':
+            with db() as c:
+                related_state=c.execute("SELECT id,body FROM settings WHERE id IN (?, 'selected-action-plan') ORDER BY id",
+                    ('action-plan:'+new['plan_id'],)).fetchall()
+        return target,old,new,digest([target,old,new,related_state])
+
+    async def confirmation_current(s,card):
+        if card['tool_version']==1:return card['input_version']==version()
+        if card['tool_version']!=CONFIRMATION_VERSION:return False
+        try:
+            args=json.loads(card['new_value'])['arguments']
+            _,_,_,current=await confirmation_change(s,card['tool_name'],args,card['run_id'])
+            return current==card['input_version']
+        except ValueError:
+            return False
+
+    async def reuse_confirmation(s,token):
+        with db() as c:cards=rows(c,'SELECT * FROM chat_confirmations WHERE token=? AND session_id=?',(token,s['id']))
+        if not cards:return False
+        card=cards[0]
+        return card['status']=='applied' or (
+            card['status']=='pending' and card['expires_at']>now() and await confirmation_current(s,card))
+
     async def invoke(s,name,args,run_id):
         tool,args=scope_check(s,dict(tool=name,arguments=args))
         if tool.permission!='write':return await read_tool(s,name,args,run_id)
-        before=version()
-        target,old,new=await prepare(s,name,args,run_id)
-        if before!=version():raise ValueError('数据刚刚变化，请重新生成确认卡')
         token=uid()
-        with db() as c:c.execute('INSERT INTO chat_confirmations VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-            (token,s['id'],run_id,name,1,target,json.dumps(old,ensure_ascii=False),json.dumps(new,ensure_ascii=False),before,
-             'pending',now(),(clock()+timedelta(minutes=15)).isoformat(),None,None))
+        with db() as c:
+            c.execute('BEGIN IMMEDIATE')
+            marker=transaction_connection.set(c)
+            try:
+                target,old,new,basis=await confirmation_change(s,name,args,run_id)
+                payload=dict(arguments=args,change=new)
+                c.execute('INSERT INTO chat_confirmations VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                    (token,s['id'],run_id,name,CONFIRMATION_VERSION,target,json.dumps(old,ensure_ascii=False),
+                     json.dumps(payload,ensure_ascii=False),basis,'pending',now(),(clock()+timedelta(minutes=15)).isoformat(),None,None))
+            finally:
+                transaction_connection.reset(marker)
         return dict(confirmation_token=token,status='pending',target=target,old=scoped_value(s,name,old),new=scoped_value(s,name,new),
             note='等待用户确认，尚未执行；执行后现有方案需重新核对。')
 
@@ -506,11 +544,12 @@ def install(app,db,assets,read_model,request_model,transaction_connection,frozen
                 if card['status']!='pending':return dict(status=card['status'],result=card['result_summary'])
                 if not accepted:status='rejected';result={'message':'已拒绝，未修改应用状态'}
                 elif card['expires_at']<=now():status='expired';result={'message':'确认已过期，请重新提出请求'}
-                elif card['input_version']!=version():status='invalidated';result={'message':'持仓、行情或设置已变化，旧确认已失效'}
+                elif not await confirmation_current(s,card):status='invalidated';result={'message':'这项变更所依据的数据已变化，请重新生成确认卡'}
                 else:
                     c.execute('SAVEPOINT confirmed_action')
                     try:
-                        new=json.loads(card['new_value'])
+                        payload=json.loads(card['new_value'])
+                        new=payload['change'] if card['tool_version']==CONFIRMATION_VERSION else payload
                         if scope is not None:
                             if card['tool_name']!='remember':raise ValueError('此确认卡不支持记忆范围')
                             new['scope']=memory_scope(scope)
@@ -521,7 +560,7 @@ def install(app,db,assets,read_model,request_model,transaction_connection,frozen
                             if s['kind']=='security' and new.get('security_key') not in (None,s['security_key']):raise ValueError('证券会话不能为其他证券保存记忆')
                             new.update({k:options[k] for k in ('conflict_action','conflict_signature') if k in options})
                             new.setdefault('scope','session')
-                            c.execute('UPDATE chat_confirmations SET new_value=? WHERE token=?',(json.dumps(new,ensure_ascii=False),token))
+                            c.execute('UPDATE chat_confirmations SET new_value=? WHERE token=?',(json.dumps(payload,ensure_ascii=False),token))
                         result=await execute_write(s,card['tool_name'],card['target_key'],new)
                         if isinstance(result,dict) and result.get('requires_conflict_choice'):
                             c.execute('ROLLBACK TO confirmed_action');c.execute('RELEASE confirmed_action')
@@ -778,7 +817,7 @@ def install(app,db,assets,read_model,request_model,transaction_connection,frozen
                 s={**s,'available_securities':[dict(key=key(a),name=a.get('name','')) for a in available_assets()
                     if s['kind']=='portfolio' or (s['kind']=='security' and key(a)==s['security_key'])][:60]}
                 await asyncio.wait_for(orchestrate(s,rid,config,research_config,db,lambda identity:context_state(identity,rid),run_record,update_run,
-                    message,invoke,scope_check,request_model,frozen_model,clock,current_version=version,account_version=account_version),timeout=420)
+                    message,invoke,scope_check,request_model,frozen_model,clock,reuse_confirmation,current_version=version,account_version=account_version),timeout=420)
             except asyncio.CancelledError:
                 update_run(rid,'cancelled')
                 with db() as c:c.execute("UPDATE chat_tool_calls SET status='cancelled',finished_at=? WHERE run_id=? AND status IN ('queued','running')",(now(),rid))
@@ -797,11 +836,13 @@ def install(app,db,assets,read_model,request_model,transaction_connection,frozen
 
     async def reset_followups():
         pending=list(monitors.values())
-        for task in pending:task.cancel()
-        if pending:await asyncio.gather(*pending,return_exceptions=True)
         monitors.clear()
-        with db() as c:links=rows(c,"SELECT session_id,task_id FROM chat_task_links WHERE notified=0")
-        for item in links:monitor(session(item['session_id']),item['task_id'])
+        for task in pending:task.cancel()
+        with db() as c:
+            links=rows(c,"""SELECT s.id,s.kind,s.security_key,l.task_id FROM chat_task_links l
+                JOIN chat_sessions s ON s.id=l.session_id WHERE l.notified=0""")
+        for item in links:monitor(item,item['task_id'])
+        if pending:await asyncio.gather(*pending,return_exceptions=True)
 
     @app.on_event('startup')
     async def startup():

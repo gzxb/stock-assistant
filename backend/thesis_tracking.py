@@ -79,11 +79,161 @@ def direction(source):
     return source.get('direction'),source.get('adjustment')
 
 
-def source_change(previous, current):
+def direction_events(sources):
+    """Keep one occurrence id across consecutive studies with the same direction."""
+    previous, occurrences, result, aliases = {}, {}, [], {}
+    for source in sorted(sources, key=lambda row: (row.get('at') or '', row['id'])):
+        group = source['key'], source['kind']
+        prior = previous.get(group)
+        if prior and direction(prior) != direction(source):
+            occurrences[group] = digest(['direction-v2', *group, prior['id'], source['id']])
+        if 'direction_event' in source:
+            aliases[(*group,occurrences.get(group))]=source['direction_event']
+        result.append({**source, 'direction_event': occurrences.get(group)})
+        previous[group] = source
+    initial_runs={}
+    for source in result:
+        if source['direction_event'] is None:
+            initial_runs.setdefault((source['key'],source['kind']),[]).append(source)
+    for run in initial_runs.values():
+        # Preserve legacy fallback ids on first allocation, then retain their anchor.
+        anchor=next((s['direction_anchor'] for s in run if s.get('direction_anchor')),run[-1]['id'])
+        for source in run:source['direction_anchor']=anchor
+    for source in result:
+        group=source['key'],source['kind'],source['direction_event']
+        source['direction_event']=aliases.get(group,source['direction_event'])
+    return sorted(result, key=lambda row: row.get('at') or '', reverse=True)
+
+
+def report_events(sources):
+    """Share report occurrence ids across providers and repeated identical studies."""
+    previous, occurrences, result, aliases = {}, {}, [], {}
+    for source in sorted(sources, key=lambda row: (row.get('evidence_at') or row.get('at') or '', row['id'])):
+        events = {}
+        for field in ('financial', 'allocation'):
+            fact = source.get('facts', {}).get(field)
+            if not fact:
+                continue
+            group = source['key'], field
+            old = previous.get(group)
+            if old and fact['period'] < old['period']:
+                continue
+            signature = fact['period'], fact['values']
+            if not old or signature != (old['period'], old['values']):
+                occurrences[group] = digest(['report-v2', *group, signature, source['kind'], source['id']])
+            previous[group] = fact
+            events[field] = occurrences[group]
+            if field in source.get('report_events',{}):
+                aliases[(*group,events[field])]=source['report_events'][field]
+        result.append({**source, 'report_events': events})
+    for source in result:
+        source['report_events']={field:aliases.get((source['key'],field,event),event)
+                                 for field,event in source['report_events'].items()}
+    return direction_events(result)
+
+
+def persist_source_events(connection,sources):
+    """Keep allocated identities independent of the bounded display/query window."""
+    prefix='review-source-events:'
+    def identity(source):return prefix+digest([source['key'],source['kind'],source['id']])
+    ids=[identity(source) for source in sources]
+    saved={i:json.loads(body) for i,body in connection.execute(
+        'SELECT id,body FROM settings WHERE id IN (SELECT value FROM json_each(?))',(json.dumps(ids),))}
+    def signatures(source):
+        return {field:digest([fact['period'],fact['values']]) for field in ('financial','allocation')
+                if (fact:=source.get('facts',{}).get(field))}
+    for source in sources:
+        cached=saved.get(identity(source),{})
+        reports=cached.get('reports',{})
+        source['report_events']={field:reports[field]['event'] for field,signature in signatures(source).items()
+                                 if reports.get(field,{}).get('signature')==signature}
+        prior=cached.get('direction',{})
+        if prior.get('signature')==digest(direction(source)):
+            source['direction_event']=prior['event']
+            source['direction_anchor']=prior.get('anchor')
+    result=report_events(sources)
+    for source in result:
+        record=dict(reports={field:dict(signature=signature,event=source['report_events'][field])
+                             for field,signature in signatures(source).items() if field in source['report_events']},
+                    direction=dict(signature=digest(direction(source)),event=source['direction_event'],anchor=source.get('direction_anchor')))
+        ident=identity(source)
+        if saved.get(ident)!=record:
+            connection.execute('INSERT OR REPLACE INTO settings VALUES (?,?)',(ident,json.dumps(record)))
+    return result
+
+
+def direction_changes(change):
+    if 'direction_changes' in change:
+        return change['direction_changes']
+    return [dict(event=change['direction_event'], baseline=change['baseline'], current=change['current'])] if change['direction_changed'] else []
+
+
+def fact_event_id(fact):
+    return digest(['disclosure', fact['fingerprint']])
+
+
+def change_event_ids(change):
+    if not change:
+        return []
+    return [fact_event_id(fact) for fact in change['facts']] + [row['event'] for row in direction_changes(change)]
+
+
+def merge_changes(changes):
+    if not changes:
+        return None
+    ordered = sorted(changes, key=lambda row: row['current']['at'], reverse=True)
+    primary = max(ordered, key=lambda row: (bool(row['facts']), row['current']['at']))
+    facts, directions = {}, {}
+    for change in ordered:
+        for fact in change['facts']:
+            facts.setdefault(fact['fingerprint'], fact)
+        for row in direction_changes(change):
+            directions.setdefault(row['event'], row)
+    merged = {**primary, 'facts': sorted(facts.values(), key=lambda row: (
+        row['kind'] == 'financial' or bool(row.get('risk_keywords')), row['date']), reverse=True),
+        'baselines': list({change['baseline']['kind']: change['baseline'] for change in ordered}.values()),
+        'direction_changes': list(directions.values()), 'direction_changed': bool(directions),
+        'conditions': list(dict.fromkeys(condition for change in ordered for condition in change['conditions']))[:3]}
+    merged['review_events'] = change_event_ids(merged)
+    return merged
+
+
+def unreviewed_change(change, reviewed):
+    if not change:
+        return None
+    facts = [fact for fact in change['facts'] if fact_event_id(fact) not in reviewed]
+    changed = change['direction_changed'] and change['direction_event'] not in reviewed
+    if not facts and not changed:
+        return None
+    remaining = {**change, 'facts': facts, 'direction_changed': changed}
+    remaining['review_events'] = change_event_ids(remaining)
+    return remaining
+
+
+def source_change(previous, current, direction_previous=None, evidence_baselines=None):
     old_capture=previous.get('evidence_at') or previous.get('at') or ''
     new_capture=current.get('evidence_at') or current.get('at') or ''
-    facts=compare_evidence(previous.get('facts',{}),current.get('facts',{}),old_capture) if new_capture>=old_capture else []
-    direction_changed = previous['kind']==current['kind'] and direction(previous) != direction(current)
+    facts = []
+    if new_capture >= old_capture:
+        for field in ('financial', 'allocation', 'announcements'):
+            baseline = (evidence_baselines or {}).get(field)
+            old = baseline['snapshot'] if baseline else previous.get('facts', {}).get(field)
+            if baseline and new_capture < (baseline['source'].get('evidence_at') or baseline['source'].get('at') or ''):
+                continue
+            new = current.get('facts', {}).get(field)
+            additions = compare_evidence({field: old} if old is not None else {},
+                                         {field: new} if new is not None else {}, old_capture)
+            for fact in additions:
+                if field != 'announcements':
+                    fact['fingerprint'] = (current.get('report_events') or {}).get(field) or digest([
+                        'report-v2', current['key'], field, new['period'], new['values'], current['kind'], current['id']])
+                    fact['snapshot'] = new
+                fact['source'] = compact_source(current)
+            facts.extend(additions)
+    direction_previous = direction_previous or previous
+    direction_changed = (direction_previous['kind']==current['kind']
+                         and direction(direction_previous) != direction(current)
+                         and (direction_previous.get('at') or '') < (current.get('at') or ''))
     if not facts and not direction_changed:
         return None
     conditions=previous.get('invalidations',[])+previous.get('conditions',[])
@@ -91,10 +241,15 @@ def source_change(previous, current):
            'allocation':('配置','仓位','净值','债券','权益','持仓')}
     matching=[condition for condition in conditions if any(
         any(term in condition for term in terms.get(fact['kind'],())) for fact in facts)]
-    return dict(previous=previous['direction'], previous_adjustment=previous.get('adjustment'),
-                baseline=compact_source(previous), current=compact_source(current), facts=facts,
+    baseline = direction_previous if direction_changed else previous
+    change = dict(previous=baseline['direction'], previous_adjustment=baseline.get('adjustment'),
+                baseline=compact_source(baseline), current=compact_source(current), facts=facts,
                 direction_changed=direction_changed,
+                direction_event=(current.get('direction_event') or digest([
+                    'direction-v2', current['key'], current['kind'], direction_previous['id'], current.get('direction_anchor') or current['id']])) if direction_changed else None,
                 conditions=list(dict.fromkeys(matching or conditions))[:3])
+    change['review_events'] = change_event_ids(change)
+    return change
 
 
 def historical_facts(connection, kind, identity, captured_at):
@@ -142,31 +297,52 @@ def recent_sources(connection, keys):
     if not keys:
         return []
     by = []
-    for identity, body in connection.execute("""
-        SELECT id, json_object('captured_at',json_extract(input_json,'$.captured_at'),
+    for identity, asset_key, body in connection.execute("""
+        WITH matched AS (
+            SELECT analyses.id,input_json,requested_at,
+                json_extract(stage.value,'$.asset.market')||'|'||json_extract(stage.value,'$.asset.kind')||'|'||
+                json_extract(stage.value,'$.asset.code') AS asset_key
+            FROM analyses,json_each(input_json,'$.analysis_pipeline.stages') AS stage
+            WHERE status='completed' AND COALESCE(json_extract(input_json,'$.account_changed'),0)=0
+                AND json_extract(stage.value,'$.status')='completed'
+                AND json_type(stage.value,'$.assessment')='object'
+                AND COALESCE(json_extract(stage.value,'$.research_reused'),0)=0
+        ), ranked AS (
+            SELECT *,row_number() OVER (PARTITION BY asset_key ORDER BY requested_at DESC,id DESC) AS position
+            FROM matched WHERE asset_key IN (SELECT value FROM json_each(?))
+        )
+        SELECT id,asset_key, json_object('captured_at',json_extract(input_json,'$.captured_at'),
             'review_facts',json_extract(input_json,'$.review_facts'),
             'analysis_pipeline',json_object('stages',json_extract(input_json,'$.analysis_pipeline.stages')))
-        FROM analyses WHERE status='completed' AND json_extract(input_json,'$.analysis_pipeline.stages') IS NOT NULL
-            AND COALESCE(json_extract(input_json,'$.account_changed'),0)=0
-        ORDER BY requested_at DESC LIMIT 50
-    """):
+        FROM ranked WHERE position<=50
+    """, (json.dumps(sorted(keys)),)):
         data=json.loads(body)
-        matching=[source for source in analysis_sources(identity,data) if source['key'] in keys]
+        matching=[source for source in analysis_sources(identity,data) if source['key'] == asset_key]
         by.extend(hydrate_sources(connection,matching,data['review_facts'],data['captured_at']))
-    for identity, body in connection.execute("""
-        SELECT substr(id,13), json_object('finished_at',json_extract(body,'$.finished_at'),
+    for identity, asset_key, body in connection.execute("""
+        WITH matched AS (
+            SELECT settings.id,body,json_extract(proposal.value,'$.key') AS asset_key
+            FROM settings,json_each(body,'$.proposals') AS proposal
+            WHERE settings.id LIKE 'action-plan:%' AND json_extract(body,'$.status')='completed'
+                AND COALESCE(json_extract(proposal.value,'$.summary_omitted'),0)=0
+                AND COALESCE(json_extract(proposal.value,'$.research_status'),'')<>'failed'
+        ), ranked AS (
+            SELECT *,row_number() OVER (PARTITION BY asset_key ORDER BY id DESC) AS position
+            FROM matched WHERE asset_key IN (SELECT value FROM json_each(?))
+        )
+        SELECT substr(id,13),asset_key, json_object('finished_at',json_extract(body,'$.finished_at'),
             'review_facts',json_extract(body,'$.review_facts'),'research_captured_at',json_extract(body,'$.research_captured_at'),
             'proposals',json_extract(body,'$.proposals'),'stages',json_extract(body,'$.stages'))
-        FROM settings WHERE id LIKE 'action-plan:%' AND json_extract(body,'$.status')='completed'
-            AND json_extract(body,'$.proposals') IS NOT NULL ORDER BY id DESC LIMIT 30
-    """):
+        FROM ranked WHERE position<=30
+    """, (json.dumps(sorted(keys)),)):
         data=json.loads(body)
-        matching=[source for source in plan_sources(identity,data) if source['key'] in keys]
+        matching=[source for source in plan_sources(identity,data) if source['key'] == asset_key]
         by.extend(hydrate_sources(connection,matching,data['review_facts'],data['research_captured_at']))
-    return sorted((source for source in by if source['at']), key=lambda source: source['at'], reverse=True)
+    return persist_source_events(connection,[source for source in by if source['at']])
 
 
 def research_changes(sources, held_keys, since):
+    sources = report_events(sources)
     latest, compared, candidates = {}, set(), {}
     for source in sources:
         k=source['key']
@@ -187,13 +363,14 @@ def research_changes(sources, held_keys, since):
     changed = {}
     for group, change in candidates.items():
         k, _ = group
-        if k not in changed or (bool(change['facts']),change['current']['at'])>(
-            bool(changed[k]['facts']),changed[k]['current']['at']):
-            changed[k]=dict(name=latest[group]['name'],**change)
-    return sorted(changed.values(),key=lambda change:change['current']['at'],reverse=True)
+        changed.setdefault(k, []).append(change)
+    names = {source['key']: source['name'] for source in sources}
+    return sorted((dict(name=names[k], **merge_changes(changes)) for k, changes in changed.items()),
+                  key=lambda change:change['current']['at'],reverse=True)
 
 
 def review_queue(tracks, sources, holdings, today, *, check_quantity=True):
+    sources = report_events(sources)
     quantities = {key(asset): number(asset.get('quantity')) for asset in holdings}
     latest, by_ref = {}, {}
     for source in sources:
@@ -204,13 +381,35 @@ def review_queue(tracks, sources, holdings, today, *, check_quantity=True):
         if track['closed']:
             continue
         origin = track['origin']
+        # Old reviews used their reference as a baseline. New reviews acknowledge
+        # exact events, independently of the optional user-selected reference.
         prior = next((event['source'] for event in reversed(track['reviews'])
-                      if event.get('source') and event['source']['kind'] != 'transaction'), origin)
+                      if 'reviewed_events' not in event and event.get('source')
+                      and event['source']['kind'] != 'transaction'), origin)
         prior = by_ref.get((origin['key'],prior['kind'],prior['id']),prior)
-        compared = [(source,source_change(prior,source)) for kind in ('analysis','plan')
-                    if (source:=latest.get((origin['key'],kind))) and source['at']>(prior.get('at') or '')]
-        changes = [change for _,change in compared if change]
-        change = max(changes,key=lambda item:(bool(item['facts']),item['current']['at']),default=None)
+        reviewed = {identity for event in track['reviews'] for identity in event.get('reviewed_events', [])}
+        evidence_baselines = {}
+        for event in track['reviews']:
+            updates = event.get('evidence_updates', [])
+            for update in updates:
+                evidence_baselines[update['kind']] = update
+        compared = []
+        baselines = {source['kind']: source for source in track.get('comparison_baselines', [])}
+        for kind in ('analysis', 'plan'):
+            source = latest.get((origin['key'], kind))
+            evidence_prior = next((event['source'] for event in reversed(track['reviews'])
+                if 'reviewed_events' not in event and event.get('source') and event['source']['kind']==kind),
+                baselines.get(kind, prior))
+            if not source or source['at'] <= (evidence_prior.get('at') or ''):
+                continue
+            direction_prior = next((reference for event in reversed(track['reviews'])
+                if (reference := next((row for row in event.get('direction_sources', []) if row['kind']==kind), None)
+                    or (
+                    event.get('source') if 'reviewed_events' not in event else None))
+                and reference['kind'] == kind), evidence_prior)
+            compared.append((source, source_change(evidence_prior, source, direction_prior, evidence_baselines)))
+        changes = [remaining for _,change in compared if (remaining := unreviewed_change(change, reviewed))]
+        change = merge_changes(changes)
         source = change['current'] if change else next((compact_source(source) for source,_ in compared
                                                        if source['kind']==prior['kind']),None)
         quantity = number(track.get('last_quantity', origin.get('quantity')))
@@ -221,9 +420,11 @@ def review_queue(tracks, sources, holdings, today, *, check_quantity=True):
             queue.append(dict(id=track['id'], key=origin['key'], name=origin['name'], due=due,
                               changed=change, holding_changed=held_changed,
                               current_quantity=format(current_quantity.normalize(), 'f') if held_changed else None,
+                              holding_quantity=format(current_quantity.normalize(), 'f') if check_quantity else None,
                               review_on=track['review_on'],
                               trigger=track['trigger'], next_step=track['next_step'], revision=track['revision'],
                               origin=compact_source(origin), conditions=(origin.get('invalidations') or origin.get('conditions') or [])[:3],
+                              review_events=change_event_ids(change),
                               suggested_source=source))
     return sorted(queue, key=lambda row: (not row['due'], row['review_on'], row['name']))
 
@@ -310,20 +511,67 @@ def quick_event(connection, track, body, stamp):
                 source=reviewed_source(source),closed=False)
 
 
-def apply_event(track, event, holdings):
+def apply_event(track, event, holdings, body):
     current=next((asset for asset in holdings if key(asset)==track['origin']['key']),None)
+    quantity=current['quantity'] if current else '0'
+    if 'expected_quantity' in body:
+        expected=number(body['expected_quantity'])
+        if expected is None or expected!=number(quantity):
+            raise ValueError('复查期间持仓数量已变化，请刷新后重新核对')
+        event['reviewed_quantity']=quantity
+        track['last_quantity']=quantity
     track['reviews'].append(event)
     track.update(revision=track['revision']+1,closed=event['closed'],trigger=event['trigger'],
-                 review_on=event['review_on'],next_step=event['next_step'],
-                 last_quantity=current['quantity'] if current else '0')
+                 review_on=event['review_on'],next_step=event['next_step'])
+
+
+def acknowledge_events(connection, track, body, event, today):
+    if 'reviewed_events' not in body:
+        return  # Keep references in legacy clients/records backward compatible.
+    identities = body['reviewed_events']
+    if (not isinstance(identities, list) or len(identities) > 64 or
+        any(not isinstance(identity, str) or len(identity) != 64 or
+            any(char not in '0123456789abcdef' for char in identity) for identity in identities)):
+        raise ValueError('本次复查事项无效，请刷新后重试')
+    sources = recent_sources(connection, {track['origin']['key']})
+    queue = review_queue([track], sources, [], today, check_quantity=False)
+    available = set(queue[0]['review_events']) if queue else set()
+    if not set(identities).issubset(available):
+        raise ValueError('待复查证据已变化，请刷新后重新核对')
+    event['reviewed_events'] = list(dict.fromkeys(identities))
+    change = queue[0]['changed'] if queue else None
+    if change:
+        updates, directions = {}, {}
+        for fact in change['facts']:
+            if fact_event_id(fact) not in identities:
+                continue
+            reference = fact['source']
+            source_kind = reference['kind']
+            # Only advance a direction reference when its visible transition
+            # was also acknowledged. Unread transitions remain independent.
+            if not any(row['current']['kind']==source_kind and row['event'] not in identities
+                       for row in direction_changes(change)):
+                directions[source_kind] = reference
+            if fact['kind'] in ('financial', 'allocation'):
+                update = dict(kind=fact['kind'], snapshot=fact['snapshot'], source=reference)
+                prior_update = updates.get(fact['kind'])
+                if not prior_update or (update['snapshot']['period'], reference.get('evidence_at') or reference['at']) > (
+                        prior_update['snapshot']['period'], prior_update['source'].get('evidence_at') or prior_update['source']['at']):
+                    updates[fact['kind']] = update
+        for row in direction_changes(change):
+            if row['event'] in identities:
+                directions[row['current']['kind']] = row['current']
+        event['evidence_updates'] = list(updates.values())
+        event['direction_sources'] = list(directions.values())
 
 
 def install(app, db, clock, read_assets):
     @app.get('/api/thesis-reviews')
     def list_reviews():
         with db() as connection:
-            connection.execute('BEGIN')
+            connection.execute('BEGIN IMMEDIATE')
             tracks = read_tracks(connection)
+            quantities={key(asset):asset['quantity'] for asset in read_assets(connection)[1]}
             keys = {track['origin']['key'] for track in tracks if not track['closed']}
             sources = recent_sources(connection, keys)
             for identity, body in connection.execute("SELECT id,body FROM transactions ORDER BY rowid DESC"):
@@ -336,6 +584,7 @@ def install(app, db, clock, read_assets):
         for source in sources:
             options[source['key']].setdefault(source['kind'], []).append(compact_source(source))
         return dict(tracks=sorted(tracks, key=lambda track: (track['closed'], track['review_on'] or '', track['created_at'])),
+                    holding_quantities=quantities,
                     comparisons=comparisons,sources={k: [source for group in by_kind.values() for source in group[:8]]
                              for k, by_kind in options.items()}, today=clock().date().isoformat())
 
@@ -361,17 +610,27 @@ def install(app, db, clock, read_assets):
                     ref=first.get('source') or {}
                     requested=quick.get('source') or {}
                     if not isinstance(requested,dict) or (
-                        first.get('outcome'),first.get('review_on'),ref.get('kind'),ref.get('id'),first.get('evidence')
+                        first.get('outcome'),first.get('review_on'),ref.get('kind'),ref.get('id'),first.get('evidence'),first.get('reviewed_events')
                     )!=(quick.get('outcome'),quick.get('review_on'),requested.get('kind'),requested.get('id'),
-                        require_text(quick,'evidence','补充说明',optional=True)):
+                        require_text(quick,'evidence','补充说明',optional=True),quick.get('reviewed_events')):
                         raise ValueError('这条判断已在跟踪中，请刷新后打开现有记录')
                 return existing
             track = dict(id=identity, origin=source, created_at=stamp, closed=False, revision=0, reviews=[],
                          trigger=require_text(body, 'trigger', '复查触发条件'),
                          next_step=require_text(body, 'next_step', '下一步'),
                          review_on=review_date(body.get('review_on'), stamp[:10]))
+            if 'comparison_baselines' in body:
+                refs = body['comparison_baselines']
+                if not isinstance(refs, list) or len(refs)>2:
+                    raise ValueError('复查参照无效，请刷新后重试')
+                baselines = [reviewed_source(resolve_source(connection, ref, k)) for ref in refs]
+                if any(row['kind']=='transaction' for row in baselines) or len({row['kind'] for row in baselines}) != len(baselines):
+                    raise ValueError('复查参照须为不同类型的研究记录')
+                track['comparison_baselines'] = baselines
             if quick is not None:
-                apply_event(track,quick_event(connection,track,quick,stamp),read_assets(connection)[1])
+                event = quick_event(connection,track,quick,stamp)
+                acknowledge_events(connection,track,quick,event,stamp[:10])
+                apply_event(track,event,read_assets(connection)[1],quick)
             connection.execute('INSERT INTO settings VALUES (?,?)', (PREFIX + identity, json.dumps(track, ensure_ascii=False)))
             return track
 
@@ -403,6 +662,7 @@ def install(app, db, clock, read_assets):
                              next_step=require_text(body, 'next_step', '下一步'),
                              review_on=None if close else review_date(body.get('review_on'), stamp[:10]),
                              source=reviewed_source(source), closed=close)
-            apply_event(track,event,read_assets(connection)[1])
+            acknowledge_events(connection,track,body,event,stamp[:10])
+            apply_event(track,event,read_assets(connection)[1],body)
             connection.execute('UPDATE settings SET body=? WHERE id=?', (json.dumps(track, ensure_ascii=False), PREFIX + identity))
             return track

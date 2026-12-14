@@ -52,6 +52,8 @@ async def verify(source_runtime,output,profile=None,max_calls=4):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='http://testserver',
                                      headers={'X-Stock-Client':'local-ui'}) as client:
             async def post(path,body):
+                from test_write_support import prepare_write
+                body=await prepare_write(client,path,body)
                 response=await client.post('/api/'+path,json=body)
                 if response.status_code!=200:raise ValueError('合成验收请求未通过应用校验')
                 return response.json()

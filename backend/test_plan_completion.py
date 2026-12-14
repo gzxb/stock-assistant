@@ -136,7 +136,8 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse((await c.client.get('/api/funds-estimate')).json()['confirmed'])
         self.assertTrue((await c.client.get('/api/action-plans/'+p['id'])).json()['input_changed'])
         stale=await c.client.post('/api/fund-execution',json=body,headers=c.headers);self.assertEqual(stale.status_code,400)
-        stale_cash=await c.client.post('/api/funds-estimate',json=dict(amount='9400',expected_fund_execution_version=cash.get('current_fund_execution_version')),headers=c.headers)
+        from test_write_support import protect_body
+        stale_cash=await c.client.post('/api/funds-estimate',json=protect_body('funds-estimate',dict(amount='9400'),cash),headers=c.headers)
         self.assertEqual(stale_cash.status_code,400)
         await c.post('funds-estimate',dict(amount='9400'))
         self.assertTrue((await c.client.get('/api/investment')).json()['cash']['confirmed'])

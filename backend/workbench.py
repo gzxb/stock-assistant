@@ -31,7 +31,21 @@ def install(app,db,assets,read_model):
         with db() as c:rows=c.execute("SELECT id,status,finished_at,input_json FROM analyses WHERE purpose='recap' AND status IN ('completed','failed','interrupted') AND finished_at>=? ORDER BY requested_at DESC LIMIT 10",(cutoff,)).fetchall()
         return [dict(id=r[0],status=r[1],finished_at=r[2],result_status=result_status(json.loads(r[3] or '{}')) if r[1]=='completed' else r[1]) for r in rows]
     def recent():
-        with db() as c:rows=c.execute('SELECT id,input_json FROM analyses WHERE input_json IS NOT NULL ORDER BY requested_at DESC LIMIT 50').fetchall()
+        with db() as c:rows=c.execute("""
+            WITH matched AS (
+                SELECT analyses.id,requested_at,json_extract(input_json,'$.captured_at') AS captured_at,stage.value,
+                    json_extract(stage.value,'$.asset.market')||'|'||json_extract(stage.value,'$.asset.kind')||'|'||
+                    json_extract(stage.value,'$.asset.code') AS asset_key
+                FROM analyses,json_each(input_json,'$.analysis_pipeline.stages') AS stage
+                WHERE analyses.status='completed' AND COALESCE(json_extract(input_json,'$.account_changed'),0)=0
+                    AND json_extract(stage.value,'$.status')='completed'
+                    AND json_type(stage.value,'$.asset')='object' AND json_type(stage.value,'$.assessment')='object'
+                    AND COALESCE(json_extract(stage.value,'$.research_reused'),0)=0
+            ), ranked AS (
+                SELECT *,row_number() OVER (PARTITION BY asset_key ORDER BY requested_at DESC,id DESC) AS position FROM matched
+            ) SELECT id,json_object('captured_at',captured_at,'analysis_pipeline',
+                json_object('stages',json_array(json(value)))) FROM ranked WHERE position=1
+        """).fetchall()
         found={}
         for record_id,body in rows:
             data=json.loads(body)

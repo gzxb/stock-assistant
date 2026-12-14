@@ -16,8 +16,9 @@ def read_cash(c):
     row=c.execute("SELECT body FROM settings WHERE id='funds_estimate'").fetchone()
     version=digest(c.execute('SELECT id,body FROM transactions ORDER BY id').fetchall())
     change=c.execute("SELECT body FROM settings WHERE id='fund-execution-change'").fetchone()
-    return cash_guard(cash_confirmation(json.loads(row[0]) if row else dict(amount=None,updated_at=None),version),
-                      json.loads(change[0]) if change else None)
+    saved=json.loads(row[0]) if row else None
+    return dict(cash_guard(cash_confirmation(saved or dict(amount=None,updated_at=None),version),
+                          json.loads(change[0]) if change else None),current_cash_version=digest(saved))
 
 
 def account_version(db):

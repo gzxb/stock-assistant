@@ -46,6 +46,8 @@ class ActionPlanTests(unittest.IsolatedAsyncioTestCase):
         a=dict(market='SZ',kind='stock',code='000001')
         return json.dumps(dict(summary='保留现金，分条件加仓。',suggestions=[dict(key=key(a),action='add',priority=1,target_min='30',target_max='40',price_min='9',price_max='11',reason='测试报价证据',risks=['价格波动'],invalidations=['事实变化'],evidence_ids=[key(a)+':financial_trends'])])), 'mock'
     async def post(self,path,body):
+        from test_write_support import prepare_write
+        body=await prepare_write(self.client,path,body)
         r=await self.client.post('/api/'+path,json=body,headers=self.headers)
         self.assertLess(r.status_code,400,r.text);return r.json()
     async def wait(self,identity):
@@ -221,7 +223,7 @@ class ActionPlanTests(unittest.IsolatedAsyncioTestCase):
         strategies=(await self.client.get('/api/holding-strategies')).json()
         expected=dict(zip(('000001','000002','000003'),('long_term','short_term','swing')))
         for s in strategies:s.update(strategy=expected[s['code']],note='逐证券策略')
-        await self.post('holding-strategies',dict(plans=strategies))
+        strategies=await self.post('holding-strategies',dict(plans=strategies))
         await self.post('funds-estimate',dict(amount='10000'))
         payloads=[]
         async def model(config,messages):

@@ -55,6 +55,8 @@ async def verify_suite(source_runtime,output,profile=None,max_calls=28,only=None
             try:
                 async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='http://testserver',headers={'X-Stock-Client':'local-ui'}) as client:
                     async def post(route,data):
+                        from test_write_support import prepare_write
+                        data=await prepare_write(client,route,data)
                         r=await client.post('/api/'+route,json=data)
                         if r.status_code!=200:raise ValueError('合成验收应用请求失败：'+route)
                         return r.json()

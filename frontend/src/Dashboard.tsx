@@ -108,10 +108,10 @@ export default function Dashboard({navigate}:{navigate:(page:string)=>void}){
      {item.seen_tokens&&<div className="actions"><button disabled={markingSeen} onClick={()=>markSeen(item)}>本次看过，暂不操作</button></div>}
      <details><summary>设下次复查</summary>
       <QuickReview key={(review?.revision??0)+':'+(current?.id||'')} track={review} origin={origin} current={current}
-       conditions={change?.conditions} today={queue.today} onSaved={saved}/>
+       conditions={change?.conditions} today={queue.today} onSaved={saved} reviewEvents={change?.review_events} baselines={change?.baselines}/>
      </details>
      {review&&<><details><summary>调整判断或记录更多</summary><ReviewForm key={review.revision} track={review}
-      current={current} sources={current?[current]:[]} today={queue.today} onSaved={saved}/></details>
+      current={current} sources={current?[current]:[]} today={queue.today} onSaved={saved} reviewEvents={change?.review_events}/></details>
       <button onClick={()=>{localStorage.setItem('stock-thesis-target',review.id);navigate('reviews')}}>查看复查历史</button></>}
     </>}
    </li>;

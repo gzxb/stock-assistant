@@ -5,7 +5,7 @@ from decimal import Decimal,ROUND_HALF_UP
 from fastapi import HTTPException
 from pydantic import BaseModel
 from portfolio_review import build as portfolio_review,read_preferences,saved_risk_facts
-from thesis_tracking import read_tracks,recent_sources,review_queue,research_changes
+from thesis_tracking import read_tracks,recent_sources,review_queue,research_changes,change_event_ids,direction_changes
 from investment import digest, key as security_key
 
 SEEN_PREFIX = 'dashboard-review-seen:'
@@ -51,18 +51,28 @@ def judgment_items(queue, seen):
    priorities.append(priority)
 
   if change:
-   facts = [fact for fact in change['facts'] if unseen(['disclosure', fact['fingerprint']])]
+   available = [fact for fact in change['facts'] if digest([kind, identity, ['disclosure', fact['fingerprint']]]) not in seen]
+   facts = available[:4]
+   for fact in facts:
+    unseen(['disclosure', fact['fingerprint']])
+   disclosures = [fact for fact in facts if fact.get('comparison') != 'first_available']
    if any(fact['kind']=='financial' or fact.get('risk_keywords') or
-          (fact['kind']=='allocation' and any(row['before']!=row['after'] for row in fact['values'])) for fact in facts):
+          (fact['kind']=='allocation' and any(row.get('before')!=row['after'] for row in fact['values'])) for fact in disclosures):
     reason('有新披露证据', 1)
-   elif facts:
+   elif disclosures:
     reason('有一般披露更新', 3)
-   current = change['current']
-   model_changed = change['direction_changed'] and unseen(['model', current['kind'],
-       change['previous'], change['previous_adjustment'], current['direction'], current.get('adjustment')])
+   if len(disclosures)<len(facts):
+    reason('有资料补齐', 1)
+   model_changes = direction_changes(change)
+   model_changes = [row for row in model_changes if unseen(['model-v2', row['event']])]
+   model_changed = bool(model_changes)
    if model_changed and not facts:
     reason('研究建议重新评估', 3)
-   change = {**change, 'facts':facts, 'direction_changed':model_changed} if facts or model_changed else None
+   change = {**change, 'facts':facts, 'direction_changed':model_changed,
+             'direction_changes':model_changes,
+             'remaining_facts':len(available)-len(facts)} if facts or model_changed else None
+   if change:
+    change['review_events'] = change_event_ids(change)
 
   if review:
    due = review['due'] and unseen(['due', review['revision'], review['review_on']])
@@ -71,7 +81,8 @@ def judgment_items(queue, seen):
     reason('已到复查日期', 2)
    if holding_changed:
     reason('持仓数量已变化', 3)
-   details = dict(review={**review, 'due':due, 'holding_changed':holding_changed, 'changed':change})
+   details = dict(review={**review, 'due':due, 'holding_changed':holding_changed, 'changed':change,
+                          'review_events':change_event_ids(change)})
   else:
    details = dict(change=change)
   if priorities:
@@ -170,7 +181,7 @@ def install(app,db,read_assets,stock_quote,fund_quote,clock,calendar):
  @app.get('/api/dashboard/reviews')
  def local_reviews():
   with db() as c:
-   if not c.in_transaction:c.execute('BEGIN')
+   if not c.in_transaction:c.execute('BEGIN IMMEDIATE')
    captured_at=clock()
    _, current=read_assets(c)
    context=review_context(c,current,captured_at)
@@ -203,7 +214,7 @@ def install(app,db,read_assets,stock_quote,fund_quote,clock,calendar):
  @app.get('/api/dashboard')
  async def dashboard(force:bool=False):
   with db() as c:
-   if not c.in_transaction:c.execute('BEGIN')
+   if not c.in_transaction:c.execute('BEGIN IMMEDIATE')
    captured_at=clock()
    day=captured_at.date().isoformat()
    state,current=read_assets(c)

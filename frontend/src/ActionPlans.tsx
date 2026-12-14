@@ -77,7 +77,7 @@ export default function ActionPlans({navigate}:{navigate:(page:string)=>void}){
  async function confirmCash(){
   GM('');
   try{
-   const cash=await api('funds-estimate',{amount:cashAmount,expected_transaction_version:config.cash.current_transaction_version,expected_fund_execution_version:config.cash.current_fund_execution_version});
+   const cash=await api('funds-estimate',{amount:cashAmount,expected_cash_version:config.cash.current_cash_version,expected_transaction_version:config.cash.current_transaction_version,expected_fund_execution_version:config.cash.current_fund_execution_version});
    C((current:any)=>({...current,cash}));CA(cash.amount);GM('可用资金已确认，可以点击“生成持仓操作方案”。');
   }catch(e:any){
    GM(e.message);

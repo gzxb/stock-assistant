@@ -50,6 +50,13 @@ def known_date(value,today):
     except (ValueError,TypeError):return False
 
 
+def financial_reports(source,today):
+    """One validity contract for disclosed financial snapshots in every consumer."""
+    if not usable(source):return []
+    return [r for r in source.get('reports',[]) if known_date(r.get('report_date'),today)
+            and known_date(r.get('published_date'),today) and r['report_date']<=r['published_date']]
+
+
 def profitability(reports, latest, industry, evidence_id, url):
     if not latest:
         return dict(status='unavailable',reason='缺少已披露且带日期的财务数据。')
@@ -142,8 +149,7 @@ def build(assets,evidence,cash,preferences,captured_at):
                 if number(value) is not None:
                     metrics.append(dict(label=label,value=money(number(value)),unit=unit,evidence_id=k+':'+source,date=period,published_date=published,note=note))
             finance=research.get('financial_trends') or {}
-            reports=[r for r in finance.get('reports',[]) if known_date(r.get('published_date'),today) and known_date(r.get('report_date'),today)
-                     and r['report_date']<=r['published_date']] if usable(finance) else []
+            reports=financial_reports(finance,today)
             latest=max(reports,key=lambda r:(r['report_date'],r['published_date'])) if reports else {}
             vals=latest.get('values',{});comparisons=latest.get('same_period_comparison',{})
             valuation=research.get('valuation_history') or {};industry=valuation.get('industry') or a.get('industry') or ''

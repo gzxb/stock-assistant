@@ -34,6 +34,8 @@ class AnalysisTests(unittest.IsolatedAsyncioTestCase):
         self.temp.cleanup()
 
     async def post(self, path, body):
+        from test_write_support import prepare_write
+        body=await prepare_write(self.client,path,body)
         response = await self.client.post('/api/' + path, json=body, headers=self.headers)
         self.assertLess(response.status_code, 400, response.text)
         return response.json()

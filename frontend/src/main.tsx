@@ -29,7 +29,7 @@ names.recaps='每日复盘';
 names.reviews='判断跟踪';
 names.actions='操作方案';names.candidates='候选观察';
 names.chat='对话助手';
-return <div className="shell"><aside><b className="brand">持序 <small>LOCAL</small></b><p>让每一笔持有，都有依据。</p><nav>{Object.entries(names).map(([k,v])=><button className={page===k?'selected':''} key={k} onClick={()=>{P(k);G('')}}>{v as string}<span>↗</span></button>)}</nav><footer>● 数据保存在本机<br/>个人投资工作台 · 1.2 开发版</footer></aside><main><ServiceStatus/><header><div><small>你的投资，清晰有序</small><h1>{names[page]}</h1></div><span className="badge">本地单用户</span></header>{msg&&<div className="notice" role="status">{msg}</div>}
+return <div className="shell"><aside><b className="brand">持序 <small>LOCAL</small></b><p>让每一笔持有，都有依据。</p><nav>{Object.entries(names).map(([k,v])=><button className={page===k?'selected':''} key={k} onClick={()=>{P(k);G('')}}>{v as string}<span>↗</span></button>)}</nav><footer>● 数据保存在本机<br/>个人投资工作台 · 1.2.2</footer></aside><main><ServiceStatus/><header><div><small>你的投资，清晰有序</small><h1>{names[page]}</h1></div><span className="badge">本地单用户</span></header>{msg&&<div className="notice" role="status">{msg}</div>}
 {page==='home'&&<Dashboard navigate={P}/>}
 {page==='reviews'&&<ThesisReviews navigate={P}/>}
 {page==='chat'&&<Chat navigate={P}/>}

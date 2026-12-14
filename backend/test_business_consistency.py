@@ -226,7 +226,8 @@ class BusinessConsistencyTests(unittest.IsolatedAsyncioTestCase):
 
         tomorrow=(f.now.date()+timedelta(days=1)).isoformat()
         updated=await f.post('thesis-reviews/'+track['id']+'/record',
-            dict(quick=True,revision=track['revision'],outcome='wait',review_on=tomorrow))
+            dict(quick=True,revision=track['revision'],outcome='wait',review_on=tomorrow,
+                 expected_quantity=holding['review']['holding_quantity']))
         self.assertEqual(len(updated['reviews']),1)
         f.now+=timedelta(days=1)
         self.assertEqual((await queue())['items'][0]['reason'],'已到复查日期')

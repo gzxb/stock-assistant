@@ -379,9 +379,10 @@ def create_app(data_dir=None):
     def market_is_open(now=None):
         return calendar.market_open(now or shanghai_now())
 
-    def alert_rules():
-        with db() as c:
-            rows=c.execute('SELECT id,market,kind,code,name,direction,threshold,enabled,triggered FROM alert_rules ORDER BY rowid').fetchall()
+    def alert_rules(c=None):
+        if c is None:
+            with db() as connection:return alert_rules(connection)
+        rows=c.execute('SELECT id,market,kind,code,name,direction,threshold,enabled,triggered FROM alert_rules ORDER BY rowid').fetchall()
         return [dict(id=r[0],market=r[1],kind=r[2],code=r[3],name=r[4],direction=r[5],threshold=r[6],
                      enabled=bool(r[7]),triggered=bool(r[8])) for r in rows]
 
@@ -614,35 +615,33 @@ def create_app(data_dir=None):
     @app.post('/api/funds-estimate')
     async def save_funds_estimate(request:Request):
         body=await request.json()
-        from investment import digest
         amount=number(body.get('amount',''))
         with db() as c:
             c.execute('BEGIN IMMEDIATE')
-            transaction_version=digest(c.execute('SELECT id,body FROM transactions ORDER BY id').fetchall())
-            if 'expected_transaction_version' in body and body['expected_transaction_version']!=transaction_version:
-                raise ValueError('核对期间交易记录又有变化，请重新打开持仓与资金页，核对余额后保存。')
-            change=c.execute("SELECT body FROM settings WHERE id='fund-execution-change'").fetchone()
-            execution_version=json.loads(change[0]).get('version') if change else None
-            if 'expected_fund_execution_version' in body and body['expected_fund_execution_version']!=execution_version:
-                raise ValueError('核对期间基金执行金额有变化，请重新读取资金并核对后保存。')
-            result=dict(amount=amount,updated_at=shanghai_now().isoformat(),transaction_version=transaction_version,fund_execution_version=execution_version)
+            from business_state import read_cash
+            current=read_cash(c)
+            for name in ('cash','transaction','fund_execution'):
+                field='expected_'+name+'_version'
+                if field not in body or body[field]!=current['current_'+name+'_version']:
+                    raise ValueError('资金或账户状态已更新，请重新打开持仓与资金页，核对余额后保存。')
+            result=dict(amount=amount,updated_at=shanghai_now().isoformat(),transaction_version=current['current_transaction_version'],
+                        fund_execution_version=current['current_fund_execution_version'],revision=current.get('revision',0)+1)
             c.execute("INSERT OR REPLACE INTO settings VALUES ('funds_estimate',?)",(json.dumps(result),))
-        return funds_estimate()
+            return read_cash(c)
     @app.get('/api/fund-positions')
     def fund_positions():
         with db() as c:
             return [json.loads(row[0]) for row in c.execute('SELECT body FROM fund_positions ORDER BY code')]
 
-    def strategy_assets():
-        state=portfolio()['snapshot'] or {}
+    def strategy_assets(c):
+        state=read_portfolio(c)['snapshot'] or {}
         assets=[]
         for item in state.get('positions',[]):
             quantity=Decimal(str(item.get('quantity','0')))
             if quantity>0:
                 assets.append(dict(market=item['market'],kind=item['kind'],code=str(item['code']),
                                    name=item.get('name',''),quantity=str(quantity)))
-        with db() as c:
-            funds=[json.loads(row[0]) for row in c.execute('SELECT body FROM fund_positions ORDER BY code')]
+        funds=[json.loads(row[0]) for row in c.execute('SELECT body FROM fund_positions ORDER BY code')]
         for item in funds:
             quantity=Decimal(str(item['units']))
             if quantity>0:
@@ -650,42 +649,52 @@ def create_app(data_dir=None):
                                    name=item.get('name',''),quantity=str(quantity)))
         return assets
 
-    @app.get('/api/holding-strategies')
-    def get_holding_strategies():
-        with db() as c:
-            saved={(r[0],r[1],r[2]):dict(strategy=r[3],exit_plan=r[4],note=r[5])
-                   for r in c.execute('SELECT market,kind,code,strategy,exit_plan,note FROM holding_strategies')}
+    def read_holding_strategies(c=None):
+        if c is None:
+            with db() as connection:
+                if not connection.in_transaction:connection.execute('BEGIN')
+                return read_holding_strategies(connection)
+        from investment import digest
+        saved={(r[0],r[1],r[2]):dict(strategy=r[3],exit_plan=r[4],note=r[5])
+               for r in c.execute('SELECT market,kind,code,strategy,exit_plan,note FROM holding_strategies')}
         result=[]
-        for asset in strategy_assets():
+        for asset in strategy_assets(c):
             plan=dict(saved.get((asset['market'],asset['kind'],asset['code']),
                       dict(strategy='pending',exit_plan='none',note='')))
-            result.append(dict(**asset,**plan))
+            result.append(dict(**asset,**plan,revision=digest([asset,plan])))
         return result
+
+    @app.get('/api/holding-strategies')
+    def get_holding_strategies():return read_holding_strategies()
 
     @app.post('/api/holding-strategies')
     async def save_holding_strategies(request:Request):
         body=await request.json()
         entries=body.get('plans') if isinstance(body,dict) else None
         if not isinstance(entries,list):raise ValueError('持仓策略格式无效')
-        current={(a['market'],a['kind'],a['code']) for a in strategy_assets()}
-        normalized=[];seen=set()
-        for entry in entries:
-            if not isinstance(entry,dict):raise ValueError('持仓策略格式无效')
-            key=(entry.get('market'),entry.get('kind'),str(entry.get('code','')))
-            if key not in current or key in seen:raise ValueError('持仓已变化或重复，请刷新后保存')
-            seen.add(key)
-            strategy=entry.get('strategy');exit_plan=entry.get('exit_plan');note=entry.get('note','')
-            is_fund=key[1] in ('fund','etf')
-            strategies=('pending','defensive','broad_market','overseas','sector') if is_fund else ('pending','long_term','swing','short_term','exit')
-            plans=('none','maintain','observe','redeem') if is_fund else ('none','break_even','swing_recovery')
-            if strategy not in strategies:raise ValueError('请选择基金配置用途' if is_fund else '请选择一个持仓策略')
-            if exit_plan not in plans:raise ValueError('调整或退出计划无效')
-            if not isinstance(note,str) or len(note)>1000:raise ValueError('持有理由最多 1000 字')
-            normalized.append((*key,strategy,exit_plan,note.strip()))
-        if seen!=current:raise ValueError('持仓列表已变化，请刷新后保存')
         with db() as c:
+            if not c.in_transaction:c.execute('BEGIN IMMEDIATE')
+            current_rows=read_holding_strategies(c)
+            revisions={(a['market'],a['kind'],a['code']):a['revision'] for a in current_rows}
+            current=set(revisions)
+            normalized=[];seen=set()
+            for entry in entries:
+                if not isinstance(entry,dict):raise ValueError('持仓策略格式无效')
+                key=(entry.get('market'),entry.get('kind'),str(entry.get('code','')))
+                if key not in current or key in seen:raise ValueError('持仓已变化或重复，请刷新后保存')
+                if entry.get('revision')!=revisions[key]:raise ValueError('持仓策略已更新，请刷新后重新核对；本次修改尚未保存')
+                seen.add(key)
+                strategy=entry.get('strategy');exit_plan=entry.get('exit_plan');note=entry.get('note','')
+                is_fund=key[1] in ('fund','etf')
+                strategies=('pending','defensive','broad_market','overseas','sector') if is_fund else ('pending','long_term','swing','short_term','exit')
+                plans=('none','maintain','observe','redeem') if is_fund else ('none','break_even','swing_recovery')
+                if strategy not in strategies:raise ValueError('请选择基金配置用途' if is_fund else '请选择一个持仓策略')
+                if exit_plan not in plans:raise ValueError('调整或退出计划无效')
+                if not isinstance(note,str) or len(note)>1000:raise ValueError('持有理由最多 1000 字')
+                normalized.append((*key,strategy,exit_plan,note.strip()))
+            if seen!=current:raise ValueError('持仓列表已变化，请刷新后保存')
             c.executemany('INSERT OR REPLACE INTO holding_strategies VALUES (?,?,?,?,?,?)',normalized)
-        return get_holding_strategies()
+            return read_holding_strategies(c)
 
     @app.post('/api/fund-positions')
     async def save_fund_positions(request:Request):
@@ -959,7 +968,8 @@ def create_app(data_dir=None):
                     'daily_bars_status':{a['code']:dict(end_date=a.get('daily_history',{}).get('end_date'),current_day_complete=a.get('daily_history',{}).get('end_date')==day) for a in evidence['assets'] if a['kind']=='stock'},
                     'timing_note':'16:00前不采用当日完整日线；即使之后采集，也以各标的日线实际结束日期为准。未齐时为阶段性复盘，不把旧指标当今日确认。',
                     'previous_recap_scope':'上次模型判断仅供比较；观察事项须由当前证据核对，不推断条件已满足。'}
-            evidence['operation_context']=action_features['context']()
+            if scope!='security':evidence['operation_context']=action_features['context']()
+            else:evidence.pop('operation_context',None)
             evidence['decision_framework']=action_features['framework'](evidence)
             if 'portfolio_review' not in evidence:evidence['portfolio_review']=research_portfolio_review(evidence,scope)
             from review_evidence import from_assets as review_facts
@@ -1128,16 +1138,22 @@ def create_app(data_dir=None):
         await app.state.chat['reset_followups']()
         return dict(ok=True,message='恢复完成；恢复前数据已保存在 runtime/backups')
 
+    def alert_rules_version(c):
+        from investment import digest
+        return digest(c.execute('SELECT id,market,kind,code,name,direction,threshold,enabled FROM alert_rules ORDER BY id').fetchall())
+
     @app.get('/api/alerts')
     def get_alerts():
         with db() as c:
+            if not c.in_transaction:c.execute('BEGIN')
+            rules=alert_rules(c);rules_version=alert_rules_version(c)
             events=c.execute('SELECT id,rule_id,triggered_at,price,source_time,name,code,direction,threshold,acknowledged_at '
                              'FROM alert_events ORDER BY triggered_at DESC LIMIT 100').fetchall()
         history=[dict(id=r[0],rule_id=r[1],triggered_at=r[2],price=r[3],source_time=r[4],name=r[5],code=r[6],
                       direction=r[7],threshold=r[8],acknowledged=bool(r[9])) for r in events]
         _,current=analysis_assets()
-        options={tuple(a[k] for k in ('market','kind','code')):a for a in alert_rules()+current+action_features['alert_assets']()}
-        return dict(status=alert_status(),rules=alert_rules(),events=history,
+        options={tuple(a[k] for k in ('market','kind','code')):a for a in rules+current+action_features['alert_assets']()}
+        return dict(status=alert_status(),rules=rules,rules_version=rules_version,events=history,
             securities=[dict(market=a['market'],kind=a['kind'],code=a['code'],name=a['name'],key='|'.join((a['market'],a['kind'],a['code']))) for a in options.values()])
 
     @app.post('/api/alerts/rules')
@@ -1171,6 +1187,9 @@ def create_app(data_dir=None):
                                    code=key[2],name=asset['name'],direction=direction,threshold=threshold,
                                    enabled=bool(item.get('enabled',True))))
         with db() as c:
+            if not c.in_transaction:c.execute('BEGIN IMMEDIATE')
+            if body.get('expected_version')!=alert_rules_version(c):
+                raise ValueError('提醒规则已更新，请重新读取后核对；本次修改尚未保存')
             old={row[0]:tuple(row[1:]) for row in c.execute(
                 'SELECT id,market,kind,code,direction,threshold,triggered FROM alert_rules')}
             saved_rows=[]
@@ -1181,11 +1200,10 @@ def create_app(data_dir=None):
                 saved_rows.append((rule['id'],rule['market'],rule['kind'],rule['code'],rule['name'],
                                    rule['direction'],rule['threshold'],int(rule['enabled']),
                                    int(bool(unchanged and previous[5]))))
-            if not c.in_transaction:c.execute('BEGIN IMMEDIATE')
             c.execute('DELETE FROM alert_rules')
             c.executemany('INSERT INTO alert_rules(id,market,kind,code,name,direction,threshold,enabled,triggered) '
                           'VALUES (?,?,?,?,?,?,?,?,?)',saved_rows)
-        return dict(rules=alert_rules())
+            return dict(rules=alert_rules(c),rules_version=alert_rules_version(c))
 
     @app.post('/api/alerts/{event_id}/ack')
     def acknowledge_alert(event_id:str):

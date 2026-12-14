@@ -81,7 +81,8 @@ class PortfolioReviewTests(unittest.TestCase):
     def test_home_priority_separates_confirmed_constraints_from_data_gaps(self):
         portfolio=dict(issues=[dict(code=code,text=code) for code in (
             'cash_unconfirmed','valuation_incomplete','stock_over_limit','industry_over_limit')],priorities=[])
-        change=dict(name='样例',facts=[],direction_changed=True,previous='hold',previous_adjustment=None,
+        change=dict(name='样例',facts=[],direction_changed=True,direction_event='transition',baseline=dict(id='old'),
+                    previous='hold',previous_adjustment=None,
                     current=dict(key='SZ|stock|000001',kind='analysis',direction='reduce'))
         queue=dict(theses=[],changed=[change],alerts=[],watches=1,pending=1)
         items=review_items(queue,portfolio,set(),live=True)

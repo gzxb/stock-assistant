@@ -12,7 +12,11 @@ class AppTests(unittest.TestCase):
         self.body={'date':'2026-10-30','cash':'10000.50','positions':[dict(market='SZ',kind='stock',code='000001',name='样例',quantity='100',unit_cost='10.20')]}
     def tearDown(self):
         self.client.close();self.temp.cleanup()
-    def post(self,path,body): return self.client.post('/api/'+path,json=body,headers=self.headers)
+    def post(self,path,body):
+        from test_write_support import protect_body
+        endpoint={'funds-estimate':'funds-estimate','alerts/rules':'alerts','holding-strategies':'holding-strategies'}.get(path)
+        if endpoint:body=protect_body(path,body,self.client.get('/api/'+endpoint).json())
+        return self.client.post('/api/'+path,json=body,headers=self.headers)
     def test_preview_confirm_restart_and_replay(self):
         p=self.post('portfolio/preview',self.body).json()
         self.assertIsNone(self.client.get('/api/portfolio').json()['snapshot'])

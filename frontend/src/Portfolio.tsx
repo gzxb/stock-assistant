@@ -35,7 +35,7 @@ export default function Portfolio({visible,onPage}:{visible:boolean;onPage:(page
   async function saveCash(){
     setCashBusy(true);setCashMessage('');
     try{
-      const saved=await api('funds-estimate',{amount:cashAmount,expected_transaction_version:cash.current_transaction_version,expected_fund_execution_version:cash.current_fund_execution_version});
+      const saved=await api('funds-estimate',{amount:cashAmount,expected_cash_version:cash.current_cash_version,expected_transaction_version:cash.current_transaction_version,expected_fund_execution_version:cash.current_fund_execution_version});
       setCash(saved);setCashAmount(saved.amount);setCashMessage('可用资金已保存并确认，可以生成操作方案。');
     }catch(error:any){setCashMessage(error.message)}finally{setCashBusy(false)}
   }

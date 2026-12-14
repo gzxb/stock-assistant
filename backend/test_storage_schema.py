@@ -25,7 +25,9 @@ class StorageTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             client=TestClient(create_app(folder))
             headers={'X-Stock-Client':'local-ui'}
-            client.post('/api/funds-estimate',json={'amount':'1234'},headers=headers)
+            from test_write_support import protect_body
+            saved=client.post('/api/funds-estimate',json=protect_body('funds-estimate',{'amount':'1234'},client.get('/api/funds-estimate').json()),headers=headers)
+            self.assertEqual(saved.status_code,200,saved.text)
             original=client.get('/api/funds-estimate').json()
             backup=client.get('/api/backup').content
             candidate=Path(folder)/'candidate.db';candidate.write_bytes(backup)

@@ -1,7 +1,7 @@
 """Small, dated facts for comparing research snapshots without a model call."""
 from urllib.parse import urlsplit
 
-from decision_framework import known_date, number, usable
+from decision_framework import known_date, number, usable, financial_reports
 from investment import digest, key, money
 from research_sources import announcement_risk_keywords
 
@@ -37,8 +37,8 @@ def report_values(report, fields):
 def report_facts(source, reports, fields, today, *, financial=False):
     if not usable(source):
         return None
-    eligible = {r['report_date']: r for r in reports if known_date(r.get('report_date'), today)
-                and (not financial or known_date(r.get('published_date'), today))}
+    candidates=financial_reports(source,today) if financial else [r for r in reports if known_date(r.get('report_date'),today)]
+    eligible = {r['report_date']: r for r in sorted(candidates,key=lambda r:r.get('published_date') or '')}
     if not eligible:
         return None
     period = max(eligible)
@@ -83,9 +83,9 @@ def from_assets(assets, captured_at):
 
 def financial_change(old, new):
     if new['period'] == old['period']:
-        values = [dict(label=metric, before=old['values'][metric], after=value)
+        values = [dict(label=metric, **({'before': old['values'][metric]} if metric in old['values'] else {}), after=value)
                   for metric, value in new['values'].items()
-                  if metric in old['values'] and number(old['values'][metric]) != number(value)]
+                  if metric not in old['values'] or number(old['values'][metric]) != number(value)]
         if not values:
             return None
         return dict(label='同一报告期财报数值更新', comparison='same_period_update', before_date=old['period'], values=values)
@@ -108,24 +108,28 @@ def compare(previous, current, previous_at):
     changes = []
     for field in ('financial', 'allocation'):
         old, new = previous.get(field), current.get(field)
-        if not old or not new or new['period'] < old['period']:
+        if not new or (old and new['period'] < old['period']):
             continue
-        if field == 'financial':
+        if not old:
+            details = dict(label='财务资料已补齐' if field == 'financial' else '基金配置资料已补齐',
+                           comparison='first_available', before_date=None,
+                           values=[dict(label=metric, after=value) for metric, value in new['values'].items()])
+        elif field == 'financial':
             details = financial_change(old, new)
         else:
-            values = [dict(label=metric, before=old['values'][metric], after=value)
-                      for metric, value in new['values'].items() if metric in old['values']
-                      and (new['period'] != old['period'] or old['values'][metric] != value)]
+            values = [dict(label=metric, **({'before': old['values'][metric]} if metric in old['values'] else {}), after=value)
+                      for metric, value in new['values'].items() if metric not in old['values']
+                      or new['period'] != old['period'] or old['values'][metric] != value]
             details = dict(label='基金配置披露', before_date=old['period'], values=values) if values or new['period'] > old['period'] else None
         if details:
             changes.append(dict(kind=field, date=new['period'], published=new.get('published'), url=new.get('url'),
                                 fingerprint=digest([field, new['period'], new['values']]), **details))
-    if 'announcements' in previous and 'announcements' in current:
-        seen = {item['id'] for item in previous['announcements']}
+    if 'announcements' in current:
+        seen = {item['id'] for item in previous.get('announcements', [])}
         additions = [item for item in current['announcements'] if item['id'] not in seen
                      and item['date'] >= (previous_at or '')[:10]]
         announcements = [dict(kind='announcement', label=item['title'], date=item['date'], url=item['url'],
                               fingerprint=digest(['announcement', item['id']]),
                               risk_keywords=announcement_risk_keywords(item['title'])) for item in additions]
-        changes.extend(sorted(announcements, key=lambda item: bool(item['risk_keywords']), reverse=True)[:4])
+        changes.extend(sorted(announcements, key=lambda item: bool(item['risk_keywords']), reverse=True))
     return changes

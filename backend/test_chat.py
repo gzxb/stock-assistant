@@ -52,6 +52,8 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
         self.tmp.cleanup()
 
     async def post(self,path,body):
+        from test_write_support import prepare_write
+        body=await prepare_write(self.client,path,body)
         r=await self.client.post(path,json=body)
         self.assertEqual(r.status_code,200,r.text)
         return r.json()

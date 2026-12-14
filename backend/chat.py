@@ -465,11 +465,12 @@ def install(app,db,assets,read_model,request_model,transaction_connection,frozen
             plans=await service.call('/api/holding-strategies')
             return await service.call('/api/holding-strategies',dict(plans=[new if key(p)==target else p for p in plans]))
         if name=='alert':
-            rules=(await service.call('/api/alerts'))['rules']
+            current=await service.call('/api/alerts')
+            rules=current['rules']
             rid=new.get('id')
             rules=[new if r['id']==rid else r for r in rules]
             if not rid:rules.append(new)
-            return await service.call('/api/alerts/rules',dict(rules=rules))
+            return await service.call('/api/alerts/rules',dict(rules=rules,expected_version=current['rules_version']))
         if name=='watch':return await service.call('/api/watch-items/update',new)
         if name=='adopt':return await service.call('/api/assessments/adopt',{k:new[k] for k in ('key','record_id')})
         if name=='feedback':

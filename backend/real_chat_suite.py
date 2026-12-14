@@ -38,6 +38,8 @@ async def verify_suite(source_runtime,output,profile=None,max_calls=16):
             c.execute("INSERT INTO settings VALUES ('model',?)",(json.dumps(config),));c.commit()
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='http://testserver',headers={'X-Stock-Client':'local-ui'}) as client:
             async def post(route,data):
+                from test_write_support import prepare_write
+                data=await prepare_write(client,route,data)
                 response=await client.post('/api/'+route,json=data)
                 if response.status_code!=200:raise ValueError('合成请求未通过应用校验：'+route)
                 return response.json()

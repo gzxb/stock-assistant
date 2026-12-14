@@ -72,7 +72,9 @@ class TradeChangeTests(unittest.TestCase):
             self.assertEqual(self.snapshot(),before)
 
     def test_stale_and_double_confirm_rejected_and_estimate_unchanged(self):
-        self.post('funds-estimate',dict(amount='500'))
+        from test_write_support import protect_body
+        saved=self.post('funds-estimate',protect_body('funds-estimate',dict(amount='500'),self.client.get('/api/funds-estimate').json()))
+        self.assertEqual(saved.status_code,200,saved.text)
         buy=self.add()
         p=self.post('transactions/delete-preview',dict(record_id=buy['record_id'])).json()
         self.add()

@@ -79,7 +79,7 @@ async def analyze(evidence,config,system,task,request,persist,reusable=None):
                 benchmarks=snapshot.get('benchmarks'),fund_overlap=snapshot.get('fund_overlap'),
                 market_context=snapshot.get('market_context'),research_coverage=snapshot.get('research_coverage'),
                 daily_basis=snapshot.get('daily_basis'),analysis_memory=memory,limitations=snapshot.get('limitations')))
-            payload['operation_context']=snapshot.get('operation_context')
+            if snapshot.get('scope')=='portfolio':payload['operation_context']=snapshot.get('operation_context')
             payload['decision_framework']=for_analysis(snapshot.get('decision_framework',{}),'|'.join(str(assets[0].get(k,'')) for k in ('market','kind','code')) if len(assets)==1 else None)
             payload['portfolio_review']=for_security(boundary,key(assets[0])) if len(assets)==1 else boundary
             prompt=task+'这是日内快速更新。已有评估是此前模型判断，不能当作事实或照抄结论。结合最新行情检查支持、风险、观察与失效条件；说明相对上次研究的变化和未核实事项。研究资料仅在缓存检查间隔内未变，不代表没有新事件。若行情异常或缺少证据，明确要求进一步核查，不据旧结论保证当前建议。'
@@ -91,6 +91,7 @@ async def analyze(evidence,config,system,task,request,persist,reusable=None):
             return stage['result'],stage['actual_model']
         if len(assets)<=1:
             single={**snapshot,'decision_framework':for_analysis(snapshot.get('decision_framework',{}),'|'.join(str(assets[0].get(k,'')) for k in ('market','kind','code')))}
+            if snapshot.get('scope')!='portfolio':single.pop('operation_context',None)
             single['portfolio_review']=for_security(boundary,key(assets[0]))
             stage=await call('security','单标的独立分析',model_evidence(single),task+
                 '只分析当前标的，引用来源日期与链接。'+assessment_instruction(assets[0]),assets[0])
